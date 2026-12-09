@@ -4,6 +4,13 @@ An embedded, millisecond Dual-Graph Authorization & Semantic Taint Firewall for 
 > **Live Interactive Studio:** https://gategraph-rl.vercel.app  
 > **Hackathon:** [Relate by Neo4j Hackathon](https://relate.devpost.com/) (*"Context, Connected"*) · Topics: `relate`, `relate-neo4j-hackathon`
 
+![GateGraph.rl Studio — Multi-Agent Paraphrased Leak Blocked via Relate Vector Index & 3-Hop Lineage](docs/ui_preview.png)
+
+### Verified Relate Highlights
+* **Real `relate-db 1.6.0`** running in-process locally **and live on Vercel (`~1.2 ms` avg)** — zero external server, zero Docker, zero API keys.
+* **Multi-Hop Cypher 25 (`DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`) + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one embedded `.rl` store.
+* **4 Committed Persistent `.rl` Stores** in `sessions/` + **Live Cypher 25 Console** built right into the Studio.
+
 ---
 
 ## Use case
@@ -68,12 +75,30 @@ Open **http://127.0.0.1:8088** (or try the hosted live version at **https://gate
 .venv/bin/python -m gategraph.cli audit sessions/04_mcp_live_proxy.rl
 ```
 
-### 3. Wrap Any Real MCP Stdio Server Live
+### 3. Wrap Any Real MCP Stdio Server Live (CLI, Claude Desktop, or Cursor)
 ```bash
 .venv/bin/python -m gategraph.cli proxy \
   --policy policies/triage_policy.yaml \
   --db sessions/my_live_mcp.rl \
   -- .venv/bin/python -m gategraph.demo_mcp_server
+```
+
+Drop into **Claude Desktop** (`claude_desktop_config.json`) or **Cursor** (`.cursor/mcp.json`) to firewall any existing MCP server:
+```json
+{
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "/path/to/gategraph-rl/.venv/bin/python",
+      "args": [
+        "-m", "gategraph.cli", "proxy",
+        "--policy", "/path/to/gategraph-rl/policies/triage_policy.yaml",
+        "--db", "/path/to/gategraph-rl/sessions/live_session.rl",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
+      ]
+    }
+  }
+}
 ```
 
 ### 4. Re-Seed Stores & Run Tests / Benchmarks
