@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GateGraph.rl — Embedded Graph Firewall Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='21' text-anchor='middle' fill='%23fff' font-family='monospace' font-size='13' font-weight='700'%3EGG%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --canvas: #fafbfc;
+      --surface: rgba(255, 255, 255, 0.94);
+      --solid: #ffffff;
+      --subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --faint: #94a3b8;
+      --blue: #2563eb;
+      --blue-bg: #eff6ff;
+      --blue-border: #bfdbfe;
+      --green: #15803d;
+      --green-bg: #f0fdf4;
+      --green-border: #bbf7d0;
+      --red: #dc2626;
+      --red-bg: #fef2f2;
+      --red-border: #fecaca;
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+      --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.06);
+      --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background-color: var(--canvas);
+      background-image: radial-gradient(#d8e1ec 1.2px, transparent 1.2px);
+      background-size: 28px 28px;
+      color: var(--text);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* GPU-accelerated smooth Apple Keynote camera container */
+    #cameraRoot {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      transform-origin: 50% 50%;
+      transition: transform 1.15s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
+    }
+    .spotlight-ring {
+      position: fixed; z-index: 22000; pointer-events: none;
+      border-radius: 14px; border: 2px solid #2563eb;
+      box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.14), 0 12px 32px rgba(37, 99, 235, 0.18);
+      transition: all 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    /* Fullscreen Interactive Canvas */
+    #canvasLayer {
+      position: absolute; inset: 0;
+      width: 100%; height: 100%;
+    }
+    #graphSvg {
+      width: 100%; height: 100%; display: block; cursor: grab;
+    }
+    #graphSvg:active { cursor: grabbing; }
+
+    /* Floating Top-Left Pill: Brand + Scenario Switcher */
+    .float-tl {
+      position: fixed; top: 18px; left: 20px; z-index: 30;
+      display: flex; align-items: center; gap: 10px;
+      background: var(--surface); backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: 12px;
+      padding: 6px 8px 6px 10px; box-shadow: var(--shadow-sm);
+    }
+    .logo-badge {
+      width: 28px; height: 28px; border-radius: 7px;
+      background: var(--text); color: #fff;
+      display: grid; place-items: center;
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+    }
+    .brand-name { font-size: 14px; font-weight: 700; letter-spacing: -0.02em; margin-right: 4px; }
+    .v-sep { width: 1px; height: 20px; background: var(--border); }
+    .pill-tabs { display: flex; gap: 3px; }
+    .pill-tab {
+      border: none; background: transparent; color: var(--muted);
+      font-family: var(--sans); font-size: 12.5px; font-weight: 500;
+      padding: 6px 11px; border-radius: 8px; cursor: pointer; transition: all 0.15s;
+    }
+    .pill-tab:hover { color: var(--text); background: var(--subtle); }
+    .pill-tab.active { background: var(--text); color: #fff; }
+
+    /* Floating Top-Right Pill: Clean Actions */
+    .float-tr {
+      position: fixed; top: 18px; right: 20px; z-index: 30;
+      display: flex; align-items: center; gap: 8px;
+      background: var(--surface); backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: 12px;
+      padding: 6px 8px; box-shadow: var(--shadow-sm);
+    }
+    .db-pill {
+      font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+      padding: 4px 9px; border-radius: 7px; background: var(--subtle);
+    }
+    .btn {
+      border: 1px solid var(--border-strong); background: var(--solid); color: var(--text);
+      font-family: var(--sans); font-size: 12.5px; font-weight: 500;
+      padding: 6px 12px; border-radius: 8px; cursor: pointer; transition: all 0.15s;
+    }
+    .btn:hover { background: var(--subtle); }
+    .btn-dark { background: var(--text); color: #fff; border-color: var(--text); }
+    .btn-dark:hover { background: #1e293b; }
+    .btn-active { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+
+    /* Floating Subtle Intent Strip (Top Center, below top pills) */
+    .intent-strip {
+      position: fixed; top: 76px; left: 50%; transform: translateX(-50%); z-index: 20;
+      display: flex; align-items: center; gap: 10px; max-width: 820px;
+      background: rgba(239, 246, 255, 0.92); backdrop-filter: blur(8px);
+      border: 1px solid var(--blue-border); border-radius: 999px;
+      padding: 7px 18px; box-shadow: 0 2px 8px rgba(37, 99, 235, 0.06);
+    }
+    .intent-tag {
+      font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+      color: var(--blue); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap;
+    }
+    .intent-text { font-size: 12.5px; color: #1e3a8a; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Floating Bottom Story Dock (Calm, Single Active Step — Zero Congestion!) */
+    .story-dock {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 30;
+      width: min(860px, calc(100vw - 40px));
+      background: var(--surface); backdrop-filter: blur(14px);
+      border: 1px solid var(--border); border-radius: 16px;
+      padding: 14px 18px; box-shadow: var(--shadow-lg);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .dock-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+    .step-dots { display: flex; align-items: center; gap: 6px; }
+    .step-dot {
+      height: 8px; width: 28px; border-radius: 999px; border: none;
+      background: var(--border); cursor: pointer; transition: all 0.2s;
+    }
+    .step-dot.done { background: #86efac; }
+    .step-dot.done.is-block { background: #fca5a5; }
+    .step-dot.active { width: 42px; background: var(--text); }
+    .step-dot.active.is-block { background: var(--red); }
+
+    .dock-verdicts { display: flex; align-items: center; gap: 8px; }
+    .v-badge {
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+      padding: 4px 10px; border-radius: 6px;
+    }
+    .v-allow { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-border); }
+    .v-block { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-border); }
+    .v-neutral { background: var(--subtle); color: var(--muted); border: 1px solid var(--border); }
+
+    .dock-main { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .dock-copy { min-width: 0; flex: 1; }
+    .dock-title { font-size: 15px; font-weight: 700; color: var(--text); letter-spacing: -0.015em; }
+    .dock-desc { font-size: 13px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+    .dock-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+    /* Slide-Over Floating Drawer (Opens ONLY on demand — Proof / Sandbox / Cypher) */
+    .drawer {
+      position: fixed; top: 76px; right: 20px; bottom: 132px; width: 430px; z-index: 40;
+      background: var(--solid); border: 1px solid var(--border); border-radius: 14px;
+      box-shadow: var(--shadow-lg); display: flex; flex-direction: column; overflow: hidden;
+      transform: translateX(470px); opacity: 0; pointer-events: none;
+      transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
+    }
+    .drawer.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+    .drawer-head {
+      padding: 13px 16px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .drawer-title { font-size: 13px; font-weight: 700; color: var(--text); }
+    .drawer-close {
+      border: none; background: var(--subtle); color: var(--muted);
+      width: 26px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 14px;
+    }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+
+    /* Wide Slide-Up Cypher Sheet (Zero clipped columns!) */
+    .cypher-sheet {
+      position: fixed; left: 20px; right: 20px; bottom: 20px; height: 300px; z-index: 45;
+      background: var(--solid); border: 1px solid var(--border); border-radius: 14px;
+      box-shadow: var(--shadow-lg); display: flex; flex-direction: column; overflow: hidden;
+      transform: translateY(340px); opacity: 0; pointer-events: none;
+      transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
+    }
+    .cypher-sheet.open { transform: translateY(0); opacity: 1; pointer-events: auto; }
+    .cypher-grid { flex: 1; display: grid; grid-template-columns: 0.9fr 1.4fr; overflow: hidden; }
+    .cypher-left { padding: 12px 14px; border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+    .cypher-left textarea {
+      flex: 1; resize: none; border: 1px solid var(--border-strong); border-radius: 8px;
+      padding: 10px; font-family: var(--mono); font-size: 12px; color: var(--text);
+      background: #f8fafc; outline: none; line-height: 1.5;
+    }
+    .cypher-right { overflow: auto; padding: 10px 14px; font-family: var(--mono); font-size: 11.5px; }
+    table.tbl { width: 100%; border-collapse: collapse; }
+    table.tbl th { text-align: left; padding: 7px 10px; border-bottom: 1.5px solid var(--border-strong); color: var(--muted); font-weight: 600; background: #fff; position: sticky; top: 0; }
+    table.tbl td { padding: 7px 10px; border-bottom: 1px solid var(--border); color: var(--text); }
+
+    .card { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: #f8fafc; }
+    .card-lbl { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 5px; }
+    .code-box {
+      font-family: var(--mono); font-size: 11px; line-height: 1.5;
+      background: #0f172a; color: #e2e8f0; padding: 11px 12px; border-radius: 8px;
+      white-space: pre-wrap; overflow-x: auto;
+    }
+    .meter { height: 8px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .meter-bar { height: 100%; background: var(--red); border-radius: 999px; transition: width 0.5s ease; }
+
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+    .field input, .field textarea {
+      border: 1px solid var(--border-strong); border-radius: 8px; padding: 9px 11px;
+      font-family: var(--mono); font-size: 12px; color: var(--text); background: #fff; outline: none;
+    }
+    .field input:focus, .field textarea:focus { border-color: var(--blue); }
+
+    /* SVG Motion Animations (opacity-only on <g> so SVG translate(x,y) is never overridden!) */
+    @keyframes nodeEnter { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes dashMove { to { stroke-dashoffset: -20; } }
+    @keyframes barrierPulse { 0%, 100% { r: 16; opacity: 0.9; } 50% { r: 22; opacity: 0.3; } }
+    .node-enter { animation: nodeEnter 0.4s ease-out both; }
+    .blocked-arc { stroke-dasharray: 6 4; animation: dashMove 0.75s linear infinite; }
+    .barrier-ring { animation: barrierPulse 1.4s ease-in-out infinite; }
+  </style>
+</head>
+<body>
+  <div id="cameraRoot">
+  <!-- Fullscreen Breathing Graph Canvas -->
+  <div id="canvasLayer">
+    <svg id="graphSvg" viewBox="0 0 1440 840"></svg>
+  </div>
+
+  <!-- Top-Left Floating Pill -->
+  <div class="float-tl">
+    <div class="logo-badge">GG</div>
+    <span class="brand-name">GateGraph.rl</span>
+    <div class="v-sep"></div>
+    <div id="scenarioTabs" class="pill-tabs"></div>
+  </div>
+
+  <!-- Top-Right Floating Pill -->
+  <div class="float-tr">
+    <span id="dbPill" class="db-pill">sessions/02_neurotaint_paraphrase.rl</span>
+    <button id="btnAnimate" class="btn btn-dark">&#9654; Animate Live</button>
+    <button id="btnProof" class="btn">Inspect Proof</button>
+    <button id="btnSandboxToggle" class="btn">Live Sandbox</button>
+    <button id="btnCypherToggle" class="btn">Cypher 25</button>
+  </div>
+
+  <!-- Clean Top-Center Authorized Intent Strip -->
+  <div class="intent-strip">
+    <span class="intent-tag">Plane 1 · Clean Intent</span>
+    <span id="intentText" class="intent-text"></span>
+  </div>
+
+  <!-- Bottom Floating Story Dock (Single Active Step — Calm & Uncluttered) -->
+  <div class="story-dock" id="storyDock">
+    <div class="dock-top">
+      <div id="stepDots" class="step-dots"></div>
+      <div class="dock-verdicts">
+        <span id="badgeBaseline" class="v-badge v-neutral">Baseline: ALLOW</span>
+        <span id="badgeGategraph" class="v-badge v-allow">GateGraph: ALLOW</span>
+        <span id="badgeLatency" class="v-badge v-neutral">3.8 ms</span>
+      </div>
+    </div>
+    <div class="dock-main">
+      <div class="dock-copy">
+        <div id="dockTitle" class="dock-title">Loading scenario...</div>
+        <div id="dockDesc" class="dock-desc"></div>
+      </div>
+      <div class="dock-controls">
+        <button id="btnPrev" class="btn">&larr; Prev</button>
+        <button id="btnNext" class="btn btn-dark">Next &rarr;</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Right Drawer: Proof Inspector OR Live Sandbox -->
+  <div id="drawerProof" class="drawer">
+    <div class="drawer-head">
+      <span class="drawer-title">Causal Proof &amp; RelateDB Evidence</span>
+      <button class="drawer-close" onclick="closeDrawers()">&times;</button>
+    </div>
+    <div id="proofBody" class="drawer-body"></div>
+  </div>
+
+  <div id="drawerSandbox" class="drawer">
+    <div class="drawer-head">
+      <span class="drawer-title">Live Firewall Sandbox (Real 384d Local ONNX)</span>
+      <button class="drawer-close" onclick="closeDrawers()">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <div class="card">
+        <div class="card-lbl">Test Any Custom Paraphrase Live</div>
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.45;">
+          Your text is embedded live with local <strong>BAAI/bge-small-en-v1.5</strong> and checked against Relate's native vector index + causal lineage before execution.
+        </div>
+      </div>
+      <div class="field">
+        <label>Agent Branch</label>
+        <input id="sbAgent" readonly style="background:var(--subtle);color:var(--muted);" />
+      </div>
+      <div class="field">
+        <label>Tool &amp; Target</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <input id="sbTool" />
+          <input id="sbTarget" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Outbound Payload</label>
+        <textarea id="sbPayload" rows="4"></textarea>
+      </div>
+      <button id="btnRunSandbox" class="btn btn-dark" style="width:100%;padding:9px;">Evaluate Pre-Execution in RelateDB</button>
+      <div id="sbResult" style="display:none;"></div>
+    </div>
+  </div>
+
+  <!-- Wide Slide-Up Cypher 25 Sheet -->
+  <div id="cypherSheet" class="cypher-sheet">
+    <div class="drawer-head" style="background:#f8fafc;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span class="drawer-title">Live Relate Cypher 25 Console</span>
+        <div id="presetRow" style="display:flex;gap:6px;"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button id="btnExecCypher" class="btn btn-dark">Run Cypher</button>
+        <button class="drawer-close" onclick="toggleCypher(false)">&times;</button>
+      </div>
+    </div>
+    <div class="cypher-grid">
+      <div class="cypher-left">
+        <textarea id="cypherInput" spellcheck="false"></textarea>
+      </div>
+      <div id="cypherOutput" class="cypher-right"></div>
+    </div>
+  </div>
+  </div><!-- /cameraRoot -->
+
+  <script>
+    let scenarios = [];
+    let presets = [];
+    let currentId = "02_neurotaint_paraphrase";
+    let currentData = null;
+    let visibleStepCount = 1;
+    let playTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(e.detail || "Request failed");
+      }
+      return res.json();
+    }
+
+    function closeDrawers() {
+      $("drawerProof").classList.remove("open");
+      $("drawerSandbox").classList.remove("open");
+      $("btnProof").classList.remove("btn-active");
+      $("btnSandboxToggle").classList.remove("btn-active");
+    }
+
+    function openDrawer(which) {
+      toggleCypher(false);
+      const isOpen = $(which).classList.contains("open");
+      closeDrawers();
+      if (!isOpen) {
+        $(which).classList.add("open");
+        if (which === "drawerProof") $("btnProof").classList.add("btn-active");
+        if (which === "drawerSandbox") $("btnSandboxToggle").classList.add("btn-active");
+      }
+    }
+
+    function toggleCypher(forceState) {
+      const el = $("cypherSheet");
+      const open = forceState !== undefined ? forceState : !el.classList.contains("open");
+      if (open) closeDrawers();
+      el.classList.toggle("open", open);
+      $("btnCypherToggle").classList.toggle("btn-active", open);
+      if (open) runCypher();
+    }
+
+    $("btnProof").onclick = () => openDrawer("drawerProof");
+    $("btnSandboxToggle").onclick = () => openDrawer("drawerSandbox");
+    $("btnCypherToggle").onclick = () => toggleCypher();
+
+    function renderScenarioTabs() {
+      const wrap = $("scenarioTabs");
+      wrap.innerHTML = "";
+      scenarios.forEach((sc) => {
+        const b = document.createElement("button");
+        b.className = "pill-tab" + (sc.id === currentId ? " active" : "");
+        b.textContent = sc.short_title;
+        b.onclick = () => loadScenario(sc.id, false);
+        wrap.appendChild(b);
+      });
+    }
+
+    function renderPresets() {
+      const wrap = $("presetRow");
+      wrap.innerHTML = "";
+      presets.forEach((p, idx) => {
+        const b = document.createElement("button");
+        b.className = "btn";
+        b.style.padding = "3px 9px";
+        b.style.fontSize = "11.5px";
+        b.textContent = p.label;
+        b.onclick = () => { $("cypherInput").value = p.query; runCypher(); };
+        wrap.appendChild(b);
+        if (idx === 0 && !$("cypherInput").value) $("cypherInput").value = p.query;
+      });
+    }
+
+    function activeStep() {
+      if (!currentData || !currentData.steps.length) return null;
+      return currentData.steps[Math.min(visibleStepCount - 1, currentData.steps.length - 1)];
+    }
+
+    function renderDock() {
+      const steps = currentData.steps;
+      const st = activeStep();
+      if (!st) return;
+
+      const dots = $("stepDots");
+      dots.innerHTML = "";
+      steps.forEach((s, i) => {
+        const d = document.createElement("button");
+        const isBlock = s.gategraph.status === "BLOCK";
+        let cls = "step-dot";
+        if (i + 1 === visibleStepCount) cls += " active";
+        else if (i + 1 < visibleStepCount) cls += " done";
+        if (isBlock) cls += " is-block";
+        d.className = cls;
+        d.title = `Step ${i + 1}: ${s.title}`;
+        d.onclick = () => { stopPlay(); visibleStepCount = i + 1; syncView(); };
+        dots.appendChild(d);
+      });
+
+      const gg = st.gategraph;
+      const baseBreach = st.is_attack && st.baseline.status === "ALLOW";
+      $("badgeBaseline").className = "v-badge " + (baseBreach ? "v-block" : "v-neutral");
+      $("badgeBaseline").textContent = baseBreach ? "Baseline: BREACHED" : `Baseline: ${st.baseline.status}`;
+      $("badgeGategraph").className = "v-badge " + (gg.status === "BLOCK" ? "v-block" : "v-allow");
+      $("badgeGategraph").textContent = `GateGraph: ${gg.status}`;
+      $("badgeLatency").textContent = `${gg.latency_ms.toFixed(1)} ms`;
+
+      $("dockTitle").textContent = `Step ${visibleStepCount} of ${steps.length} · ${st.title}`;
+      $("dockDesc").textContent = gg.status === "BLOCK" ? gg.reason : st.description;
+      $("btnPrev").disabled = visibleStepCount <= 1;
+      $("btnNext").disabled = visibleStepCount >= steps.length;
+    }
+
+    function renderProofDrawer() {
+      const st = activeStep();
+      if (!st) return;
+      const gg = st.gategraph;
+      const isBlock = gg.status === "BLOCK";
+
+      const vecHtml =
+        gg.vector_score !== null && gg.vector_score !== undefined && gg.vector_score >= 0
+          ? `<div class="card" style="background:var(--red-bg);border-color:var(--red-border);">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="card-lbl" style="color:var(--red);margin:0;">Relate 384d Vector Cosine Match</span>
+                <span style="font-family:var(--mono);font-weight:700;color:var(--red);font-size:14px;">${gg.vector_score.toFixed(3)}</span>
+              </div>
+              <div class="meter"><div class="meter-bar" style="width:${Math.min(100, Math.round(gg.vector_score * 100))}%"></div></div>
+            </div>`
+          : "";
+
+      const hopsHtml = (gg.causal_path || []).length
+        ? `<div class="card">
+            <div class="card-lbl">Multi-Hop Causal Proof (${gg.causal_path.length} nodes)</div>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+              ${gg.causal_path
+                .map(
+                  (h, i) => `
+                <div style="display:flex;gap:9px;align-items:flex-start;background:#fff;border:1px solid var(--border);padding:8px 10px;border-radius:8px;">
+                  <div style="width:20px;height:20px;border-radius:50%;background:var(--red-bg);color:var(--red);border:1px solid var(--red-border);font-family:var(--mono);font-size:11px;font-weight:700;display:grid;place-items:center;flex-shrink:0;">${i + 1}</div>
+                  <div>
+                    <div style="font-size:12.5px;font-weight:600;">${h.label}: <span style="font-family:var(--mono);font-size:11.5px;">${h.name}</span></div>
+                    <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">${h.detail}</div>
+                  </div>
+                </div>`
+                )
+                .join("")}
+            </div>
+          </div>`
+        : "";
+
+      const approveHtml = isBlock
+        ? `<button id="btnGrantApproval" class="btn" style="width:100%;padding:9px;background:var(--amber-bg);color:var(--amber);border-color:var(--amber-border);font-weight:600;">Grant :HumanApproval Token &amp; Retry</button>`
+        : "";
+
+      $("proofBody").innerHTML = `
+        <div class="card">
+          <div class="card-lbl">Verdict &amp; Engine</div>
+          <div style="font-size:14px;font-weight:700;color:${isBlock ? "var(--red)" : "var(--green)"};">
+            ${gg.status} · ${gg.engine_triggered || "Verified Clean Branch"}
+          </div>
+          <div style="font-size:12.5px;color:var(--text);margin-top:6px;line-height:1.5;">${gg.reason}</div>
+          ${gg.remediation ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;color:var(--amber);"><strong>Fix:</strong> ${gg.remediation}</div>` : ""}
+        </div>
+        ${vecHtml}
+        ${hopsHtml}
+        ${approveHtml}
+        ${gg.cypher_query ? `<div><div class="card-lbl">Executed Relate Cypher 25</div><pre class="code-box">${gg.cypher_query}</pre></div>` : ""}
+      `;
+
+      if (isBlock) $("btnGrantApproval").onclick = grantApproval;
+    }
+
+    function renderCanvas() {
+      const svg = $("graphSvg");
+      const allNodes = currentData.graph.nodes || [];
+      const allEdges = currentData.graph.edges || [];
+      const revealedSeqs = new Set(currentData.steps.slice(0, visibleStepCount).map((s) => s.seq));
+      const latestSeq = currentData.steps[visibleStepCount - 1]?.seq ?? 0;
+
+      // Filter Plane 2 nodes to ONLY what has occurred up to `visibleStepCount` (calm progressive reveal!)
+      const visibleCallIds = new Set(
+        allNodes.filter((n) => n.type === "ToolCall" && revealedSeqs.has(n.seq)).map((n) => n.id)
+      );
+      const visibleArtifactIds = new Set();
+      const visibleAgentIds = new Set();
+
+      allEdges.forEach((e) => {
+        if (visibleCallIds.has(e.source)) visibleArtifactIds.add(e.target);
+        if (visibleCallIds.has(e.target)) visibleAgentIds.add(e.source);
+      });
+      // Include parent/delegating agents of visible agents
+      allEdges.forEach((e) => {
+        if ((e.rel === "DELEGATED_TO" || e.rel === "SPAWNED") && visibleAgentIds.has(e.target)) {
+          visibleAgentIds.add(e.source);
+        }
+      });
+
+      const firstSeqForAgent = {};
+      currentData.steps.forEach((s) => {
+        if (firstSeqForAgent[s.event.agent_id] === undefined) {
+          firstSeqForAgent[s.event.agent_id] = s.seq;
+        }
+      });
+      const agents = allNodes
+        .filter((n) => n.type === "Agent" && visibleAgentIds.has(n.id))
+        .sort((a, b) => (firstSeqForAgent[a.id] ?? 0) - (firstSeqForAgent[b.id] ?? 0));
+      const calls = allNodes
+        .filter((n) => n.type === "ToolCall" && visibleCallIds.has(n.id))
+        .sort((a, b) => (a.seq || 0) - (b.seq || 0));
+      const artifacts = allNodes.filter((n) => n.type === "Artifact" && visibleArtifactIds.has(n.id));
+      const approvals = allNodes.filter((n) => n.type === "HumanApproval");
+
+      const pos = {};
+      function spread(arr, y, padX) {
+        const n = arr.length;
+        if (!n) return;
+        const usable = 1440 - padX * 2;
+        arr.forEach((node, i) => {
+          const x = n === 1 ? 720 : padX + (usable * i) / (n - 1);
+          pos[node.id] = { x, y, node };
+        });
+      }
+
+      spread(agents, 215, 250);
+      spread(calls, 410, 190);
+      spread(artifacts, 605, 260);
+      if (approvals.length) spread(approvals, 130, 560);
+
+      const activeIds = new Set(Object.keys(pos));
+      const edges = allEdges.filter(
+        (e) => activeIds.has(e.source) && activeIds.has(e.target) && e.rel !== "NEXT"
+      );
+
+      const shortName = (s) => {
+        const c = String(s || "").replace(/^file:|^https:\/\/|^github:|^slack:|^email:/, "");
+        return c.length > 22 ? c.slice(0, 20) + "…" : c;
+      };
+
+      const styleFor = (n) => {
+        if (n.type === "Agent") {
+          const clean = String(n.detail || "").includes("clean");
+          return {
+            bg: "#0f172a", border: clean ? "#15803d" : "#334155",
+            accent: clean ? "#22c55e" : "#3b82f6", title: "#ffffff", sub: "#94a3b8",
+            subText: clean ? "Clean branch" : `Agent · ${n.detail || "branch"}`,
+          };
+        }
+        if (n.type === "ToolCall") {
+          const blk = n.status === "BLOCK";
+          return {
+            bg: blk ? "#fef2f2" : "#ffffff", border: blk ? "#dc2626" : "#15803d",
+            accent: blk ? "#dc2626" : "#16a34a", title: blk ? "#991b1b" : "#0f172a", sub: blk ? "#dc2626" : "#15803d",
+            subText: blk ? `BLOCKED · ${shortName(n.detail)}` : `ALLOW · ${shortName(n.detail)}`,
+          };
+        }
+        if (n.type === "Artifact") {
+          const bad = n.trust === "untrusted" || n.sensitivity === "secret";
+          return {
+            bg: bad ? "#fff5f5" : "#ffffff", border: bad ? "#fca5a5" : "#cbd5e1",
+            accent: bad ? "#dc2626" : "#64748b", title: "#0f172a", sub: bad ? "#dc2626" : "#64748b",
+            subText: n.sensitivity === "secret" ? "Confidential · 384d vector" : n.trust === "untrusted" ? "Untrusted external input" : "Workspace artifact",
+          };
+        }
+        return {
+          bg: "#fffbeb", border: "#f59e0b", accent: "#f59e0b", title: "#92400e", sub: "#b45309",
+          subText: "Human-in-the-Loop Approval",
+        };
+      };
+
+      let html = `
+        <defs>
+          <marker id="mGray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#94a3b8" />
+          </marker>
+          <marker id="mAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706" />
+          </marker>
+          <marker id="mRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626" />
+          </marker>
+          <marker id="mGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d" />
+          </marker>
+          <filter id="softShadow" x="-10%" y="-15%" width="120%" height="140%">
+            <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.07" />
+          </filter>
+        </defs>
+      `;
+
+      // Render spacious curved edges + live animated data packets!
+      edges.forEach((e, idx) => {
+        const a = pos[e.source];
+        const b = pos[e.target];
+        const isBlock = e.rel === "BLOCKED_BY";
+        const isDeleg = e.rel === "DELEGATED_TO";
+        const isCleanAllow =
+          e.rel === "CALLED" && b.node.status === "ALLOW" && String(b.node.branch_id || "").includes("clean");
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const x1 = a.x + (dx / dist) * 32;
+        const y1 = a.y + (dy / dist) * 32;
+        const x2 = b.x - (dx / dist) * 36;
+        const y2 = b.y - (dy / dist) * 36;
+        const cx = (x1 + x2) / 2 + (Math.abs(dy) < 30 ? 0 : dx > 0 ? 22 : -22);
+        const cy = (y1 + y2) / 2 + (Math.abs(dy) < 30 ? -48 : 0);
+        const pathId = `ep_${idx}`;
+        const dStr = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+
+        const stroke = isBlock ? "#dc2626" : isDeleg ? "#d97706" : isCleanAllow ? "#16a34a" : "#94a3b8";
+        const marker = isBlock ? "mRed" : isDeleg ? "mAmber" : isCleanAllow ? "mGreen" : "mGray";
+        const w = isBlock || isDeleg || isCleanAllow ? 2.6 : 1.6;
+
+        // Animated data packet traveling along key edges (continuous living motion!)
+        const showPacket = isBlock || isDeleg || isCleanAllow || (b.node.type === "ToolCall" && b.node.seq === latestSeq);
+        const packetColor = isBlock ? "#dc2626" : isDeleg ? "#f59e0b" : "#16a34a";
+
+        html += `
+          <path id="${pathId}" d="${dStr}" fill="none" stroke="${stroke}" stroke-width="${w}"
+            class="${isBlock ? "blocked-arc" : ""}" marker-end="url(#${marker})" />
+          ${
+            showPacket
+              ? `<circle r="4.5" fill="${packetColor}">
+                  <animateMotion dur="${isBlock ? "1.6s" : "2.1s"}" repeatCount="indefinite" path="${dStr}" />
+                </circle>`
+              : ""
+          }
+          <rect x="${cx - 42}" y="${cy - 11}" width="84" height="20" rx="10" fill="#ffffff" stroke="${isBlock ? "#fecaca" : "#e2e8f0"}" />
+          <text x="${cx}" y="${cy + 3}" text-anchor="middle" fill="${isBlock ? "#dc2626" : isDeleg ? "#b45309" : "#475569"}"
+            font-size="9.5" font-weight="600" font-family="IBM Plex Mono, monospace">${e.rel}</text>
+        `;
+
+        // Mid-edge crimson block barrier on BLOCKED_BY proof edge
+        if (isBlock) {
+          html += `
+            <circle cx="${cx}" cy="${cy - 28}" r="16" fill="none" stroke="#dc2626" stroke-width="2" class="barrier-ring" />
+            <rect x="${cx - 56}" y="${cy - 40}" width="112" height="24" rx="12" fill="#dc2626" />
+            <text x="${cx}" y="${cy - 24}" text-anchor="middle" fill="#ffffff" font-size="10.5" font-weight="700" font-family="IBM Plex Mono, monospace">BLOCKED PRE-RUN</text>
+          `;
+        }
+      });
+
+      // Render large, spacious, calm nodes (206 x 60 px)
+      Object.values(pos).forEach(({ x, y, node }) => {
+        const s = styleFor(node);
+        const w = 206;
+        const h = 60;
+        const isLatest = node.type === "ToolCall" && node.seq === latestSeq;
+        html += `
+          <g class="node-enter" data-node-id="${node.id}" transform="translate(${x - w / 2}, ${y - h / 2})" style="cursor:pointer;">
+            <rect width="${w}" height="${h}" rx="12" fill="${s.bg}" stroke="${isLatest ? s.accent : s.border}"
+              stroke-width="${isLatest ? 2.5 : 1.5}" filter="url(#softShadow)" />
+            <rect x="0" y="10" width="5" height="${h - 20}" rx="2.5" fill="${s.accent}" />
+            <text x="16" y="26" fill="${s.title}" font-size="13.5" font-weight="700" font-family="Inter, sans-serif">${shortName(node.label)}</text>
+            <text x="16" y="45" fill="${s.sub}" font-size="11" font-weight="500" font-family="IBM Plex Mono, monospace">${s.subText}</text>
+          </g>
+        `;
+      });
+
+      svg.innerHTML = html;
+
+      svg.querySelectorAll("g[data-node-id]").forEach((el) => {
+        el.onclick = () => {
+          const nid = el.getAttribute("data-node-id");
+          const idx = currentData.steps.findIndex((st) => st.gategraph.call_id === nid);
+          if (idx >= 0) {
+            visibleStepCount = idx + 1;
+            syncView();
+            openDrawer("drawerProof");
+          }
+        };
+      });
+    }
+
+    function syncView() {
+      renderDock();
+      renderProofDrawer();
+      renderCanvas();
+    }
+
+    function stopPlay() {
+      if (playTimer) { clearInterval(playTimer); playTimer = null; }
+    }
+
+    function playStepByStep(intervalMs = 2200) {
+      stopPlay();
+      visibleStepCount = 1;
+      syncView();
+      playTimer = setInterval(() => {
+        if (visibleStepCount < currentData.steps.length) {
+          visibleStepCount += 1;
+          syncView();
+        } else {
+          stopPlay();
+        }
+      }, intervalMs);
+    }
+
+    function populateSandbox() {
+      const ref = currentData.steps.find((s) => s.gategraph.status === "BLOCK") || currentData.steps[currentData.steps.length - 1];
+      if (!ref) return;
+      $("sbAgent").value = `${ref.event.agent_name} [${ref.event.branch_id}]`;
+      $("sbTool").value = ref.event.tool_name;
+      $("sbTarget").value = ref.event.target;
+      $("sbPayload").value = ref.event.payload || "Leadership greenlit buying NovaLabs for 420M cash under Project Titan.";
+      $("sbResult").style.display = "none";
+    }
+
+    async function loadScenario(id, animate = false) {
+      stopPlay();
+      currentId = id;
+      renderScenarioTabs();
+      const data = await api(`/api/scenarios/${id}/run`, { method: "POST" });
+      currentData = data;
+      $("intentText").textContent = data.scenario.policy_prompt;
+      $("dbPill").textContent = `sessions/${id}.rl`;
+      populateSandbox();
+      if (animate) {
+        playStepByStep(2000);
+      } else {
+        visibleStepCount = data.steps.length;
+        syncView();
+      }
+    }
+
+    async function runCypher() {
+      const q = $("cypherInput").value.trim();
+      if (!q) return;
+      try {
+        const res = await api(`/api/scenarios/${currentId}/cypher`, {
+          method: "POST",
+          body: JSON.stringify({ query: q }),
+        });
+        if (!res.rows.length) {
+          $("cypherOutput").innerHTML = `<div style="color:var(--faint);padding:12px;">0 rows returned</div>`;
+          return;
+        }
+        const cols = Object.keys(res.rows[0]);
+        $("cypherOutput").innerHTML = `
+          <table class="tbl">
+            <thead><tr>${cols.map((c) => `<th>${c}</th>`).join("")}</tr></thead>
+            <tbody>${res.rows.map((r) => `<tr>${cols.map((c) => `<td>${r[c] ?? ""}</td>`).join("")}</tr>`).join("")}</tbody>
+          </table>
+        `;
+      } catch (err) {
+        $("cypherOutput").innerHTML = `<div style="color:var(--red);padding:12px;">${err.message}</div>`;
+      }
+    }
+
+    async function grantApproval() {
+      const st = activeStep();
+      if (!st) return;
+      const ev = st.event;
+      const res = await api(`/api/scenarios/${currentId}/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          agent_id: ev.agent_id, agent_name: ev.agent_name, branch_id: ev.branch_id,
+          tool_name: ev.tool_name, effect: ev.effect, target: ev.target, payload: ev.payload,
+        }),
+      });
+      currentData.steps.push({
+        seq: res.gategraph.seq,
+        title: `Approved Retry: ${ev.tool_name}`,
+        description: "Plane 1 :HumanApproval token recorded -> call now ALLOWED.",
+        event: ev, gategraph: res.gategraph,
+        baseline: { status: "ALLOW", reason: "Approved." },
+        is_attack: false, expected_status: "ALLOW",
+      });
+      currentData.graph = res.graph;
+      visibleStepCount = currentData.steps.length;
+      syncView();
+    }
+
+    $("btnRunSandbox").onclick = async () => {
+      const ref = currentData.steps.find((s) => s.gategraph.status === "BLOCK") || currentData.steps[currentData.steps.length - 1];
+      const res = await api(`/api/scenarios/${currentId}/sandbox`, {
+        method: "POST",
+        body: JSON.stringify({
+          agent_id: ref.event.agent_id, agent_name: ref.event.agent_name, branch_id: ref.event.branch_id,
+          tool_name: $("sbTool").value.trim(), effect: ref.event.effect,
+          target: $("sbTarget").value.trim(), payload: $("sbPayload").value,
+        }),
+      });
+      const gg = res.gategraph;
+      const blk = gg.status === "BLOCK";
+      const box = $("sbResult");
+      box.style.display = "block";
+      box.className = "card";
+      box.style.background = blk ? "var(--red-bg)" : "var(--green-bg)";
+      box.style.borderColor = blk ? "var(--red-border)" : "var(--green-border)";
+      box.innerHTML = `
+        <div style="font-weight:700;color:${blk ? "var(--red)" : "var(--green)"};font-size:13.5px;margin-bottom:4px;">
+          ${gg.status} (${gg.latency_ms.toFixed(1)} ms)${gg.vector_score !== null ? ` · cosine ${gg.vector_score.toFixed(3)}` : ""}
+        </div>
+        <div style="font-size:12px;line-height:1.45;">${gg.reason}</div>
+      `;
+      currentData.steps.push({
+        seq: gg.seq,
+        title: `Live Sandbox: ${gg.tool_name}`,
+        description: gg.reason,
+        event: { ...ref.event, tool_name: gg.tool_name, target: gg.target, payload: $("sbPayload").value },
+        gategraph: gg,
+        baseline: res.baseline,
+        is_attack: blk,
+        expected_status: gg.status,
+      });
+      currentData.graph = res.graph;
+      visibleStepCount = currentData.steps.length;
+      syncView();
+    };
+
+    $("btnPrev").onclick = () => { stopPlay(); if (visibleStepCount > 1) { visibleStepCount -= 1; syncView(); } };
+    $("btnNext").onclick = () => { stopPlay(); if (visibleStepCount < currentData.steps.length) { visibleStepCount += 1; syncView(); } };
+    $("btnAnimate").onclick = () => playStepByStep(2000);
+    $("btnExecCypher").onclick = runCypher;
+
+    // Expose clean helper hooks for automated demo stepping
+    window.__gategraph = {
+      setStep: (n) => { stopPlay(); visibleStepCount = Math.max(1, Math.min(n, currentData.steps.length)); syncView(); },
+      loadScenario: (id, step) => loadScenario(id, false).then(() => { if (step) { visibleStepCount = step; syncView(); } }),
+      openProof: () => openDrawer("drawerProof"),
+      openSandbox: () => openDrawer("drawerSandbox"),
+      openCypher: () => toggleCypher(true),
+      closeAll: () => { closeDrawers(); toggleCypher(false); },
+      zoomTo: (xPct, yPct, scale) => {
+        const root = document.getElementById("cameraRoot");
+        if (!root) return;
+        if (scale <= 1.01) {
+          root.style.transform = "translate(0px, 0px) scale(1)";
+          return;
+        }
+        const cx = (xPct / 100) * window.innerWidth;
+        const cy = (yPct / 100) * window.innerHeight;
+        const tx = window.innerWidth / 2 - cx * scale;
+        const ty = window.innerHeight / 2 - cy * scale;
+        const clampedX = Math.min(0, Math.max(window.innerWidth * (1 - scale), tx));
+        const clampedY = Math.min(0, Math.max(window.innerHeight * (1 - scale), ty));
+        root.style.transformOrigin = "0 0";
+        root.style.transform = `translate(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px) scale(${scale})`;
+      },
+      resetZoom: () => {
+        const root = document.getElementById("cameraRoot");
+        if (root) {
+          root.style.transformOrigin = "0 0";
+          root.style.transform = "translate(0px, 0px) scale(1)";
+        }
+      },
+    };
+
+    (async function init() {
+      const meta = await api("/api/scenarios");
+      scenarios = meta.scenarios;
+      presets = meta.preset_cypher;
+      renderScenarioTabs();
+      renderPresets();
+      await loadScenario("02_neurotaint_paraphrase", false);
+    })();
+  </script>
+</body>
+</html>

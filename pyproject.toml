@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gategraph"
+version = "0.1.0"
+description = "Embedded <1ms Dual-Graph Authorization & Semantic Taint Firewall for MCP & Multi-Agent AI powered by Relate by Neo4j"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "relate-db",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+neural = [
+    "fastembed>=0.6.0",
+]
+dev = [
+    "fastembed>=0.6.0",
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+gategraph = "gategraph.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gategraph*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

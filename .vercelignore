@@ -1,0 +1,9 @@
+.venv/
+.model_cache/
+demo/
+scripts/
+/tests/
+.pytest_cache/
+__pycache__/
+*.pyc
+.git/
