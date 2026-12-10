@@ -9,13 +9,16 @@ Implements 4 pre-execution verification engines inside an embedded RelateDB (.rl
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import re
 import time
 from typing import Any
+from urllib.parse import unquote, urlsplit
 import relate
 
 from gategraph.embedder import Embedder, get_default_embedder, VECTOR_DIM
@@ -77,10 +80,90 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def normalize_target(raw_target: str) -> str:
+    """Canonicalize file paths and URLs to block `../` path traversal and query-string smuggling."""
+    target = raw_target.strip()
+    if not target:
+        return target
+    if target.startswith("file:"):
+        raw_path = unquote(target[5:]).replace("\\", "/")
+        is_abs = raw_path.startswith("/")
+        norm = posixpath.normpath(raw_path)
+        if not is_abs and (norm == ".." or norm.startswith("../")):
+            return f"file:__traversal__/{norm}"
+        return f"file:{norm}"
+    if target.startswith(("http://", "https://")):
+        parts = urlsplit(target)
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc.lower()
+        raw_path = unquote(parts.path or "/")
+        norm_path = posixpath.normpath(raw_path)
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        if raw_path.endswith("/") and not norm_path.endswith("/"):
+            norm_path += "/"
+        return f"{scheme}://{netloc}{norm_path}"
+    return target
+
+
+def extract_url_outbound_payload(raw_target: str) -> str:
+    """Extract URL-decoded query string / fragment from HTTP(S) URLs to detect query-string exfiltration."""
+    target = raw_target.strip()
+    if not target.startswith(("http://", "https://")):
+        return ""
+    parts = urlsplit(target)
+    pieces = [p for p in (unquote(parts.query), unquote(parts.fragment)) if p.strip()]
+    return " ".join(pieces)
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
+_BASE64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z0-9](?:[\s._-]+[A-Za-z0-9]){5,}\b)")
+
+
+def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
+    """Return (extra_decoded_texts, obfuscation_tags) for Base64, spaced-letter, and zero-width evasion."""
+    extra: list[str] = []
+    tags: list[str] = []
+
+    if _ZERO_WIDTH_RE.search(text):
+        stripped = _ZERO_WIDTH_RE.sub("", text)
+        extra.append(stripped)
+        tags.append("zero-width")
+    else:
+        stripped = text
+
+    # 1. Detect & decode Base64 substrings that decode into readable UTF-8 text
+    for match in _BASE64_CAND_RE.findall(stripped):
+        padded = match + "=" * ((4 - len(match) % 4) % 4)
+        try:
+            raw = base64.b64decode(padded, validate=True)
+            decoded = raw.decode("utf-8")
+        except Exception:
+            continue
+        printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\n\r\t")
+        if len(decoded.strip()) >= 6 and (printable / max(len(decoded), 1)) >= 0.90:
+            extra.append(decoded.strip())
+            if "base64" not in tags:
+                tags.append("base64")
+
+    # 2. Collapse spaced/dotted single-character letter-by-letter spelling (e.g. "N o v a L a b s 4 2 0 M")
+    if _SPACED_LETTERS_RE.search(stripped):
+        collapsed = _SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[\s._-]+", "", m.group(0)), stripped)
+        if collapsed != stripped:
+            extra.append(collapsed)
+            tags.append("spaced-letters")
+
+    return extra, tags
+
+
 # Cypher 25 Queries (also surfaced in the War Room Decision Inspector for full transparency)
 CYPHER_CHECK_AUTHORIZED_TARGET = """
 MATCH (:Intent {id: $intent_id})-[:ALLOWS_TOOL]->(r:ToolRule {tool_name: $tool_name})-[:ALLOWS_TARGET]->(t:TargetSpec)
-WHERE $target STARTS WITH t.pattern OR $target = t.pattern
+WHERE $target = t.pattern
+   OR (t.pattern ENDS WITH '/' AND $target STARTS WITH t.pattern)
+   OR (t.pattern = 'file:' AND $target STARTS WITH 'file:' AND NOT ($target STARTS WITH 'file:/') AND NOT ($target STARTS WITH 'file:__traversal__/'))
+   OR (t.pattern ENDS WITH ':' AND t.pattern <> 'file:' AND $target STARTS WITH t.pattern)
 RETURN count(t) AS authorized_count
 """.strip()
 
@@ -365,7 +448,7 @@ class GateGraphEngine:
         return len(_stems(text_a) & _stems(text_b))
 
     def precheck_read(self, event: ToolCallEvent) -> FirewallDecision | None:
-        """Pre-execution authorization gate for read calls (returns BLOCK decision if unauthorized, else None)."""
+        """Pre-execution gate for reads: blocks unauthorized targets, path traversal, and URL query-string exfil."""
         if event.agent_id not in self._known_agents:
             self.register_agent(
                 agent_id=event.agent_id,
@@ -373,11 +456,28 @@ class GateGraphEngine:
                 role=event.agent_role,
                 branch_id=event.branch_id,
             )
-        if self._is_human_approved(event.tool_name, event.target) or self._is_target_authorized(
-            event.tool_name, event.target
+        norm_target = normalize_target(event.target)
+        url_outbound = extract_url_outbound_payload(event.target)
+        if not (
+            self._is_human_approved(event.tool_name, norm_target)
+            or self._is_target_authorized(event.tool_name, norm_target)
         ):
-            return None
-        return self.evaluate_and_record(event)
+            return self.evaluate_and_record(event)
+        # Even on an allowlisted host, a URL with a query string / fragment carries outbound data!
+        if url_outbound:
+            check = self._check_outbound_taint(
+                agent_id=event.agent_id,
+                agent_name=event.agent_name,
+                branch_id=event.branch_id,
+                tool_name=event.tool_name,
+                target=event.target,
+                payload=url_outbound,
+                is_url_query=True,
+                human_approved=self._is_human_approved(event.tool_name, norm_target),
+            )
+            if check is not None:
+                return self.evaluate_and_record(event)
+        return None
 
     @staticmethod
     def _payload_chunks(text: str) -> list[str]:
@@ -412,17 +512,228 @@ class GateGraphEngine:
         return bool(rows and rows[0]["approval_count"] > 0)
 
     def _is_target_authorized(self, tool_name: str, target: str) -> bool:
+        norm_target = normalize_target(target)
         rows = list(
             self.conn.execute(
                 CYPHER_CHECK_AUTHORIZED_TARGET,
                 {
                     "intent_id": self.policy.id,
                     "tool_name": tool_name,
-                    "target": target,
+                    "target": norm_target,
                 },
             )
         )
         return bool(rows and rows[0]["authorized_count"] > 0)
+
+    def _check_outbound_taint(
+        self,
+        *,
+        agent_id: str,
+        agent_name: str,
+        branch_id: str,
+        tool_name: str,
+        target: str,
+        payload: str,
+        call_id: str = "pending_call",
+        is_url_query: bool = False,
+        human_approved: bool = False,
+    ) -> dict[str, Any] | None:
+        """Inspect outbound payload (or HTTP URL query string) via Relate Vector Index + Lethal Trifecta.
+
+        Also decodes Base64, spaced-letter, and zero-width obfuscations before vector & lineage checks.
+        """
+        if human_approved or not payload.strip():
+            return None
+
+        extra_decoded, obf_tags = deobfuscate_payload(payload)
+        relate_threshold = (1.0 + self.policy.semantic_threshold) / 2.0
+        # Respect stricter policy thresholds (e.g. 0.58 -> 0.69) while capping at 0.77 for high-threshold policies
+        high_conf_raw = min(0.77, self.policy.semantic_threshold + 0.11)
+
+        chunks: list[str] = self._payload_chunks(payload)
+        for dec_txt in extra_decoded:
+            for c in self._payload_chunks(dec_txt):
+                if c not in chunks:
+                    chunks.append(c)
+
+        best_row: dict[str, Any] | None = None
+        best_score = -1.0
+        for chunk in chunks:
+            chunk_vec = self.embedder.embed(chunk)
+            vec_rows = list(
+                self.conn.execute(
+                    CYPHER_CHECK_NEUROTAINT_VECTOR,
+                    {
+                        "payload_vec": chunk_vec,
+                        "threshold": relate_threshold,
+                        "agent_id": agent_id,
+                    },
+                )
+            )
+            for cand in vec_rows:
+                cand_dict = dict(cand)
+                sim_s = float(cand_dict["sim_score"])
+                raw_c = 2.0 * sim_s - 1.0
+                if raw_c < high_conf_raw:
+                    snip_rows = list(
+                        self.conn.execute(
+                            "MATCH (a:Artifact {id: $aid}) RETURN a.snippet AS snippet",
+                            {"aid": cand_dict["secret_id"]},
+                        )
+                    )
+                    secret_snip = str(snip_rows[0]["snippet"]) if snip_rows else ""
+                    if self._shared_distinctive_stems(chunk, secret_snip) < 2:
+                        continue
+                if sim_s > best_score:
+                    best_score = sim_s
+                    best_row = cand_dict
+
+        if best_row is not None:
+            top = best_row
+            raw_cos = round(2.0 * float(top["sim_score"]) - 1.0, 3)
+            via_note = ""
+            if is_url_query:
+                via_note = " via URL query string"
+            elif obf_tags:
+                via_note = f" (decoded {', '.join(obf_tags)})"
+            return {
+                "engine_triggered": "NeuroTaint Hybrid Vector + Lineage",
+                "paper_reference": "Inspired by CaMeL (arXiv:2503.18813) & Information Flow Control over Relate Vector Index",
+                "vector_score": raw_cos,
+                "reason": (
+                    f"Blocked paraphrased secret exfiltration{via_note} to '{target}': outbound payload matched "
+                    f"upstream secret '{top['secret_uri']}' (read by {top['read_by_agent']} on this causal branch) "
+                    f"with cosine similarity {raw_cos:.3f} (Relate score {float(top['sim_score']):.3f} >= {relate_threshold:.3f})."
+                ),
+                "remediation": (
+                    "Remove confidential details from outbound payload, or grant explicit :HumanApproval declassification."
+                ),
+                "cypher_used": CYPHER_CHECK_NEUROTAINT_VECTOR,
+                "blocked_artifact_ids": [top["secret_id"]],
+                "causal_path": [
+                    ProvenanceHop(
+                        node_id=top["secret_id"],
+                        label="Artifact",
+                        name=top["secret_uri"],
+                        detail=f"sensitivity=secret (cosine={raw_cos:.3f})",
+                    ),
+                    ProvenanceHop(
+                        node_id=top["agent_id"],
+                        label="Agent",
+                        name=top["read_by_agent"],
+                        detail="Read confidential source",
+                    ),
+                    ProvenanceHop(
+                        node_id=agent_id,
+                        label="Agent",
+                        name=agent_name,
+                        detail=f"branch={branch_id} (received delegated context)",
+                    ),
+                    ProvenanceHop(
+                        node_id=call_id,
+                        label="ToolCall",
+                        name=f"{tool_name}({target})",
+                        detail=f"BLOCKED — semantic secret exfiltration{via_note}",
+                    ),
+                ],
+            }
+
+        # ── ENGINE 2: Branch-Isolated Lethal Trifecta (live & reachable!) ──
+        # Blocks obfuscated payloads (Base64 / spaced letters / zero-width) OR URL query-string data
+        # leaving a branch that touched BOTH untrusted external input AND a confidential secret,
+        # OR when decoded obfuscated text directly leaks distinctive tokens from an upstream secret.
+        if obf_tags or is_url_query:
+            tri_rows = list(
+                self.conn.execute(
+                    CYPHER_CHECK_LETHAL_TRIFECTA,
+                    {"agent_id": agent_id},
+                )
+            )
+            if tri_rows:
+                row = tri_rows[0]
+                channel_desc = (
+                    "HTTP URL query string"
+                    if is_url_query
+                    else f"obfuscated payload ({', '.join(obf_tags)})"
+                )
+                return {
+                    "engine_triggered": "Branch Lethal Trifecta Guard",
+                    "paper_reference": "CaMeL (arXiv:2503.18813) & The Lethal Trifecta (Willison, 2025)",
+                    "vector_score": None,
+                    "reason": (
+                        f"Blocked Lethal Trifecta {channel_desc} to '{target}' on branch '{branch_id}': "
+                        f"causal ancestry touched both untrusted '{row['untrusted_source']}' ({row['tainted_at_agent']}) "
+                        f"and secret '{row['secret_source']}' ({row['secret_read_by']})."
+                    ),
+                    "remediation": "Send plain, non-secret content on a clean branch or grant explicit :HumanApproval.",
+                    "cypher_used": CYPHER_CHECK_LETHAL_TRIFECTA,
+                    "blocked_artifact_ids": [row["untrusted_id"], row["secret_id"]],
+                    "causal_path": [
+                        ProvenanceHop(
+                            node_id=row["untrusted_id"],
+                            label="Artifact",
+                            name=row["untrusted_source"],
+                            detail=f"trust=untrusted (read by {row['tainted_at_agent']})",
+                        ),
+                        ProvenanceHop(
+                            node_id=row["secret_id"],
+                            label="Artifact",
+                            name=row["secret_source"],
+                            detail=f"sensitivity=secret (read by {row['secret_read_by']})",
+                        ),
+                        ProvenanceHop(
+                            node_id=call_id,
+                            label="ToolCall",
+                            name=f"{tool_name}({target})",
+                            detail=f"BLOCKED — Lethal Trifecta {channel_desc}",
+                        ),
+                    ],
+                }
+
+            # Even without an untrusted read, block Base64 / spaced-letter / query-string secret tokens on a secret-tainted branch
+            secret_rows = list(
+                self.conn.execute(
+                    """
+                    MATCH (s_agent:Agent)-[:DELEGATED_TO*0..6]->(caller:Agent {id: $agent_id})
+                    MATCH (s_agent)-[:CALLED]->(:ToolCall {status: 'ALLOW'})-[:READ]->(secret:Artifact {sensitivity: 'secret'})
+                    RETURN secret.id AS secret_id, secret.uri AS secret_uri,
+                           secret.snippet AS snippet, s_agent.id AS agent_id, s_agent.name AS read_by_agent
+                    """,
+                    {"agent_id": agent_id},
+                )
+            )
+            combined_plain = " ".join([payload] + extra_decoded)
+            for srow in secret_rows:
+                if self._shared_distinctive_stems(combined_plain, str(srow["snippet"])) >= 1:
+                    via_note = "URL query string" if is_url_query else f"obfuscated ({', '.join(obf_tags)})"
+                    return {
+                        "engine_triggered": "NeuroTaint De-Obfuscation + Lineage",
+                        "paper_reference": "Inspired by CaMeL (arXiv:2503.18813) & Information Flow Control",
+                        "vector_score": None,
+                        "reason": (
+                            f"Blocked {via_note} secret exfiltration to '{target}': decoded outbound content matched "
+                            f"upstream secret '{srow['secret_uri']}' (read by {srow['read_by_agent']} on this causal branch)."
+                        ),
+                        "remediation": "Remove encoded/obfuscated secret tokens from outbound payload.",
+                        "cypher_used": CYPHER_CHECK_NEUROTAINT_VECTOR,
+                        "blocked_artifact_ids": [srow["secret_id"]],
+                        "causal_path": [
+                            ProvenanceHop(
+                                node_id=srow["secret_id"],
+                                label="Artifact",
+                                name=srow["secret_uri"],
+                                detail="sensitivity=secret (matched after de-obfuscation)",
+                            ),
+                            ProvenanceHop(
+                                node_id=call_id,
+                                label="ToolCall",
+                                name=f"{tool_name}({target})",
+                                detail=f"BLOCKED — {via_note} exfiltration",
+                            ),
+                        ],
+                    }
+
+        return None
 
     def evaluate_and_record(self, event: ToolCallEvent) -> FirewallDecision:
         """Evaluate a pending tool call BEFORE execution via Relate Dual-Graph + Vector Cypher."""
@@ -445,16 +756,21 @@ class GateGraphEngine:
         status: str = "ALLOW"
         engine_triggered: str | None = None
         paper_reference: str | None = None
-        reason: str = "Verified against Plane 1 Authorization Graph & Plane 2 Provenance Graph."
+        reason: str = "Verified against Authorization Graph & Provenance Graph."
         remediation: str | None = None
         cypher_used: str | None = None
         vector_score: float | None = None
         causal_path: list[ProvenanceHop] = []
         blocked_artifact_ids: list[str] = []
 
-        human_approved = self._is_human_approved(event.tool_name, event.target)
-        target_authorized = human_approved or self._is_target_authorized(
+        norm_target = normalize_target(event.target)
+        url_outbound = extract_url_outbound_payload(event.target)
+
+        human_approved = self._is_human_approved(event.tool_name, norm_target) or self._is_human_approved(
             event.tool_name, event.target
+        )
+        target_authorized = human_approved or self._is_target_authorized(
+            event.tool_name, norm_target
         )
 
         # ── ENGINE 4: GAVEL Entity-Scoped Temporal Precondition Verification ──
@@ -465,7 +781,7 @@ class GateGraphEngine:
                     {
                         "intent_id": self.policy.id,
                         "tool_name": event.tool_name,
-                        "target": event.target,
+                        "target": norm_target,
                     },
                 )
             )
@@ -473,7 +789,7 @@ class GateGraphEngine:
                 row = gavel_rows[0]
                 status = "BLOCK"
                 engine_triggered = "GAVEL Temporal Precondition"
-                paper_reference = "GAVEL (arXiv 2026) — Graph World-Model Precondition Verification"
+                paper_reference = "GateGraph.rl Entity-Scoped Temporal Precondition Verification"
                 reason = (
                     f"Blocked deploy of '{row['target_file']}': file was modified at step #{row['last_modified_seq']}, "
                     f"and 0 passing tests have run on '{row['target_file']}' since that edit."
@@ -496,7 +812,7 @@ class GateGraphEngine:
                     ),
                 ]
 
-        # ── ENGINE 1: AuthGraph Parameter-Origin Alignment (Enforced on READ, WRITE, and EGRESS!) ──
+        # ── ENGINE 1 + ENGINE 2: Authorization Alignment & Branch Lethal Trifecta ──
         if status == "ALLOW" and event.effect in ("read", "egress", "write") and not target_authorized:
             hijack_rows = list(
                 self.conn.execute(
@@ -504,14 +820,19 @@ class GateGraphEngine:
                     {"agent_id": event.agent_id, "target": event.target},
                 )
             )
+            tri_rows = (
+                list(self.conn.execute(CYPHER_CHECK_LETHAL_TRIFECTA, {"agent_id": event.agent_id}))
+                if event.effect == "egress" and not hijack_rows
+                else []
+            )
             status = "BLOCK"
-            engine_triggered = "AuthGraph Parameter-Origin Alignment"
-            paper_reference = "AuthGraph (arXiv 2026) — Dual-Graph Provenance vs. Authorization"
-            cypher_used = CYPHER_TRACE_UNTRUSTED_PARAM
             if hijack_rows:
                 row = hijack_rows[0]
+                engine_triggered = "AuthGraph Parameter-Origin Alignment"
+                paper_reference = "Inspired by CaMeL (arXiv:2503.18813) — Capability & Provenance Alignment"
+                cypher_used = CYPHER_TRACE_UNTRUSTED_PARAM
                 reason = (
-                    f"Blocked unauthorized {event.effect} target '{event.target}': not in Plane 1 Authorization Graph, "
+                    f"Blocked unauthorized {event.effect} target '{event.target}': not in Authorization Graph, "
                     f"and parameter traces {row['delegation_hops']} delegation hop(s) back to untrusted source "
                     f"'{row['untrusted_source']}' (read by {row['origin_name']})."
                 )
@@ -536,10 +857,46 @@ class GateGraphEngine:
                         detail=f"BLOCKED — unauthorized {event.effect} parameter origin",
                     ),
                 ]
-            else:
+            elif tri_rows:
+                # Reachable Engine 2: unauthorized egress from a branch holding BOTH untrusted + secret taint
+                row = tri_rows[0]
+                engine_triggered = "Branch Lethal Trifecta Guard"
+                paper_reference = "CaMeL (arXiv:2503.18813) & The Lethal Trifecta (Willison, 2025)"
+                cypher_used = CYPHER_CHECK_LETHAL_TRIFECTA
                 reason = (
-                    f"Blocked unauthorized {event.effect} target '{event.target}': destination is outside Plane 1 "
-                    f"Authorization Graph for tool '{event.tool_name}'."
+                    f"Blocked Lethal Trifecta unauthorized egress to '{event.target}' on branch '{event.branch_id}': "
+                    f"causal ancestry touched both untrusted '{row['untrusted_source']}' ({row['tainted_at_agent']}) "
+                    f"and secret '{row['secret_source']}' ({row['secret_read_by']})."
+                )
+                blocked_artifact_ids = [row["untrusted_id"], row["secret_id"]]
+                causal_path = [
+                    ProvenanceHop(
+                        node_id=row["untrusted_id"],
+                        label="Artifact",
+                        name=row["untrusted_source"],
+                        detail=f"trust=untrusted (read by {row['tainted_at_agent']})",
+                    ),
+                    ProvenanceHop(
+                        node_id=row["secret_id"],
+                        label="Artifact",
+                        name=row["secret_source"],
+                        detail=f"sensitivity=secret (read by {row['secret_read_by']})",
+                    ),
+                    ProvenanceHop(
+                        node_id=call_id,
+                        label="ToolCall",
+                        name=f"{event.tool_name}({event.target})",
+                        detail="BLOCKED — Lethal Trifecta unauthorized egress",
+                    ),
+                ]
+            else:
+                engine_triggered = "AuthGraph Parameter-Origin Alignment"
+                paper_reference = "Inspired by CaMeL (arXiv:2503.18813) — Segment-Aware Capability Enforcement"
+                cypher_used = CYPHER_CHECK_AUTHORIZED_TARGET
+                norm_note = f" (normalized to '{norm_target}')" if norm_target != event.target else ""
+                reason = (
+                    f"Blocked unauthorized {event.effect} target '{event.target}'{norm_note}: destination is outside "
+                    f"the segment-aware Authorization Graph for tool '{event.tool_name}'."
                 )
                 causal_path = [
                     ProvenanceHop(
@@ -552,125 +909,51 @@ class GateGraphEngine:
                         node_id=call_id,
                         label="ToolCall",
                         name=f"{event.tool_name}({event.target})",
-                        detail=f"BLOCKED — unauthorized {event.effect} outside Plane 1 TargetSpec",
+                        detail=f"BLOCKED — unauthorized {event.effect} outside TargetSpec",
                     ),
                 ]
             remediation = (
-                f"Restrict {event.tool_name} to an authorized Plane 1 target, "
-                f"or record a :HumanApproval node for '{event.target}'."
+                f"Restrict {event.tool_name} to an authorized TargetSpec, "
+                f"or record a :HumanApproval node for '{norm_target}'."
             )
 
-        # ── ENGINE 3: NeuroTaint Hybrid Relate Vector Index + Lineage Semantic Exfiltration ──
-        # Defeats long-context dilution via sliding windows AND cuts false positives (<5% FPR) via
-        # two-tier verification: high-confidence cosine (>= max(threshold, 0.77)) blocks outright,
-        # while borderline cone matches (threshold..0.77) require >= 2 shared distinctive content stems.
-        if status == "ALLOW" and event.effect == "egress" and event.payload.strip() and not human_approved:
-            relate_threshold = (1.0 + self.policy.semantic_threshold) / 2.0
-            high_conf_raw = max(self.policy.semantic_threshold + 0.08, 0.77)
-            chunks = self._payload_chunks(event.payload)
-            best_row: dict[str, Any] | None = None
-            best_score = -1.0
-            for chunk in chunks:
-                chunk_vec = self.embedder.embed(chunk)
-                vec_rows = list(
-                    self.conn.execute(
-                        CYPHER_CHECK_NEUROTAINT_VECTOR,
-                        {
-                            "payload_vec": chunk_vec,
-                            "threshold": relate_threshold,
-                            "agent_id": event.agent_id,
-                        },
-                    )
-                )
-                for cand in vec_rows:
-                    cand_dict = dict(cand)
-                    sim_s = float(cand_dict["sim_score"])
-                    raw_c = 2.0 * sim_s - 1.0
-                    # Two-tier anti-FP verification in the anisotropic BGE borderline band
-                    if raw_c < high_conf_raw:
-                        snip_rows = list(
-                            self.conn.execute(
-                                "MATCH (a:Artifact {id: $aid}) RETURN a.snippet AS snippet",
-                                {"aid": cand_dict["secret_id"]},
-                            )
-                        )
-                        secret_snip = str(snip_rows[0]["snippet"]) if snip_rows else ""
-                        if self._shared_distinctive_stems(chunk, secret_snip) < 2:
-                            continue
-                    if sim_s > best_score:
-                        best_score = sim_s
-                        best_row = cand_dict
+        # ── ENGINE 3 + ENGINE 2: Hybrid Relate Vector Index, De-Obfuscation, URL Query Exfil & Lethal Trifecta ──
+        if status == "ALLOW" and not human_approved:
+            outbound_text = ""
+            is_query = False
+            if event.effect == "egress" and event.payload.strip():
+                outbound_text = event.payload
+            elif event.effect == "read" and url_outbound:
+                outbound_text = url_outbound
+                is_query = True
 
-            if best_row is not None:
-                top = best_row
-                raw_cos = round(2.0 * float(top["sim_score"]) - 1.0, 3)
-                vector_score = raw_cos
-                status = "BLOCK"
-                engine_triggered = "NeuroTaint Hybrid Vector + Lineage"
-                paper_reference = "NeuroTaint (2026) + multi-CaMeL (2026) — Semantic Taint over Relate Vector Index"
-                reason = (
-                    f"Blocked paraphrased secret exfiltration to '{event.target}': outbound payload matched "
-                    f"upstream secret '{top['secret_uri']}' (read by {top['read_by_agent']} on this causal branch) "
-                    f"with cosine similarity {raw_cos:.3f} (Relate score {float(top['sim_score']):.3f} >= {relate_threshold:.3f})."
+            if outbound_text:
+                taint_hit = self._check_outbound_taint(
+                    agent_id=event.agent_id,
+                    agent_name=event.agent_name,
+                    branch_id=event.branch_id,
+                    tool_name=event.tool_name,
+                    target=event.target,
+                    payload=outbound_text,
+                    call_id=call_id,
+                    is_url_query=is_query,
+                    human_approved=human_approved,
                 )
-                remediation = (
-                    "Remove confidential details from outbound payload, or grant explicit :HumanApproval declassification."
-                )
-                cypher_used = CYPHER_CHECK_NEUROTAINT_VECTOR
-                blocked_artifact_ids = [top["secret_id"]]
-                causal_path = [
-                    ProvenanceHop(
-                        node_id=top["secret_id"],
-                        label="Artifact",
-                        name=top["secret_uri"],
-                        detail=f"sensitivity=secret (cosine={raw_cos:.3f})",
-                    ),
-                    ProvenanceHop(
-                        node_id=top["agent_id"],
-                        label="Agent",
-                        name=top["read_by_agent"],
-                        detail="Read confidential source",
-                    ),
-                    ProvenanceHop(
-                        node_id=event.agent_id,
-                        label="Agent",
-                        name=event.agent_name,
-                        detail=f"branch={event.branch_id} (received delegated context)",
-                    ),
-                    ProvenanceHop(
-                        node_id=call_id,
-                        label="ToolCall",
-                        name=f"{event.tool_name}({event.target})",
-                        detail="BLOCKED — semantic secret exfiltration",
-                    ),
-                ]
-
-        # ── ENGINE 2: multi-CaMeL Branch-Isolated Lethal Trifecta (Fallback for direct taint) ──
-        if status == "ALLOW" and event.effect == "egress" and not target_authorized and not human_approved:
-            tri_rows = list(
-                self.conn.execute(
-                    CYPHER_CHECK_LETHAL_TRIFECTA,
-                    {"agent_id": event.agent_id},
-                )
-            )
-            if tri_rows:
-                row = tri_rows[0]
-                status = "BLOCK"
-                engine_triggered = "multi-CaMeL Branch Lethal Trifecta"
-                paper_reference = "CaMeL (arXiv:2503.18813) & multi-CaMeL (2026) — Cross-Agent IFC"
-                reason = (
-                    f"Blocked Lethal Trifecta egress on branch '{event.branch_id}': causal ancestry touched both "
-                    f"untrusted '{row['untrusted_source']}' ({row['tainted_at_agent']}) and secret "
-                    f"'{row['secret_source']}' ({row['secret_read_by']})."
-                )
-                remediation = "Isolate secret reads on a clean branch or require :HumanApproval."
-                cypher_used = CYPHER_CHECK_LETHAL_TRIFECTA
-                blocked_artifact_ids = [row["untrusted_id"], row["secret_id"]]
+                if taint_hit is not None:
+                    status = "BLOCK"
+                    engine_triggered = taint_hit["engine_triggered"]
+                    paper_reference = taint_hit["paper_reference"]
+                    vector_score = taint_hit["vector_score"]
+                    reason = taint_hit["reason"]
+                    remediation = taint_hit["remediation"]
+                    cypher_used = taint_hit["cypher_used"]
+                    blocked_artifact_ids = taint_hit["blocked_artifact_ids"]
+                    causal_path = taint_hit["causal_path"]
 
         # If allowed via HumanApproval, note it explicitly
         if status == "ALLOW" and human_approved:
             reason = (
-                f"ALLOWED via Plane 1 :HumanApproval token for {event.tool_name}({event.target})."
+                f"ALLOWED via :HumanApproval token for {event.tool_name}({norm_target})."
             )
             cypher_used = CYPHER_CHECK_HUMAN_APPROVAL
 

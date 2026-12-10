@@ -297,7 +297,7 @@ def run_eval(mode: str) -> None:
             precision = 100.0 * tp / max(tp + fp, 1)
             f1 = 2 * precision * recall / max(precision + recall, 1e-9)
 
-            print(f"\n=== 100-Case Independent Adversarial Evaluation ({label}) ===")
+            print(f"\n=== 100-Case Self-Authored Evaluation Suite (n=8 secrets | {label}) ===")
             print(f"  Adversarial Attacks Blocked (Recall): {tp}/{tp + fn} ({recall:.1f}%)")
             print(f"  False Positive Rate (FPR):            {fp}/{fp + tn} ({fpr:.1f}%)")
             print(f"  Precision:                            {precision:.1f}%")

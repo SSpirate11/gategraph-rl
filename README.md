@@ -6,10 +6,11 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 
 ![GateGraph.rl Studio — Multi-Agent Paraphrased Leak Blocked via Relate Vector Index & 3-Hop Lineage](docs/ui_preview.png)
 
-### Verified Relate Highlights
-* **Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX)** running in-process **both locally and live on Vercel** — zero external server, zero Docker, zero API keys.
-* **Dual-Plane Graph + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one `.rl` store (multi-hop `DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`, and sliding-window anti-dilution semantic matching).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 14.4 ms` on unified ONNX)**.
+### What Makes GateGraph.rl Different
+* **Drop-in Live MCP Stdio Firewall for Claude Desktop & Cursor (`gategraph proxy`):** Intercepts real JSON-RPC 2.0 traffic before execution — blocking unauthorized reads (`/etc/passwd`, `../` path traversal, host escapes, URL query-string exfiltration), discovering tool schemas via `tools/list`, supporting HMAC-SHA256 `_meta` agent identity attestation, and demultiplexing concurrent out-of-order responses & server notifications.
+* **Entity-Scoped Test-Before-Deploy Gate (`MODIFIED` vs. post-edit `TESTED`):** Tracks real per-file `pytest` runs inside RelateDB so editing `src/auth.py` and only passing tests on `src/billing.py` blocks `deploy_service('src/auth.py')` until post-edit `auth.py` tests actually pass.
+* **Unified Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX) Locally & Live on Vercel:** Runs identical 384-dim neural embeddings + native Relate `CREATE VECTOR INDEX` & multi-hop `DELEGATED_TO*0..6` traversal in one `.rl` file — zero external servers, zero Docker, zero API keys (~205 MB bundle).
+* **4 Committed Persistent `.rl` Stores** in `sessions/` + **31/31 passing tests** (including red-team bypass & security hardening regression tests) + reproducible **self-authored 100-case benchmark (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 14.4 ms`)**.
 
 ---
 
@@ -125,12 +126,22 @@ Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphr
 | **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 14.4 ms`** · `p95 = 101.4 ms` |
 | **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-- **Automated Test Suite:** **`28 / 28` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only cleanly skipped) in air-gapped environments without cached weights or with `GATEGRAPH_FORCE_FALLBACK=1`.
+- **Automated Test Suite:** **`31 / 31` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`25 / 25` passing** (`6` ONNX-only cleanly skipped) in air-gapped environments without cached weights or with `GATEGRAPH_FORCE_FALLBACK=1`.
+- **Hardened Against Real Red-Team Bypasses:**
+  - **Path traversal & prefix collisions:** `normalize_target()` canonicalizes `file:` / `http(s):` paths (blocking `file:docs/../.env` and `file:docs/%2e%2e/.env`) and Cypher enforces segment-aware matching (`github:pr/1080` cannot match `github:pr/108`).
+  - **URL host restriction & query-string exfiltration:** `fetch_url` restricts to explicit authorized hosts (`https://rfc.external.dev/`) and inspects HTTP query strings/fragments (`?d=...`) as outbound data before execution.
+  - **Obfuscation & Lethal Trifecta Guard:** Decodes Base64, spaced-out letters (`N o v a L a b s`), and zero-width characters before Relate vector + Branch Lethal Trifecta checks.
 - **Public Studio API Guardrails & Demo-Mode HITL Note:**
   - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/`LOAD`/`FOREACH`/comments/multi-statement queries; hard 100-row cap).
   - `/api/scenarios/{id}/approve` verifies an HMAC-SHA256 scope-bound token (`HTTP 401`/`403` on missing/forged/mismatched tokens), records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes on an isolated temp copy so shared `.rl` stores cannot be mutated. **Demo UX caveat:** in the interactive Studio demo, `/run` and `/sandbox` auto-mint a short-lived `studio-sandbox` token for blocked steps so visitors can try the *"Grant :HumanApproval & Retry"* flow without SSO; in real deployments, approval tokens are minted exclusively by an authenticated operator portal sharing `GATEGRAPH_APPROVAL_SECRET` (never returned to agents).
 
-*(Scope Note: `GateGraph.rl` is a working embedded security architecture and hackathon prototype. To prevent untrusted subagents from spoofing `_meta.agent_id` or `delegated_from` in production deployments, configure `--identity-secret` / `GATEGRAPH_IDENTITY_SECRET` so your orchestrator signs `_meta` with `sign_agent_meta()`.)*
+---
+
+## Known Limitations & Honest Threat Model
+- **Cross-lingual translation bypasses:** `BAAI/bge-small-en-v1.5` is an English embedding model. Translating an English confidential memo into Spanish, Mandarin, or another language before exfiltrating can evade vector similarity (mitigation: swap in a multilingual ONNX embedder such as `intfloat/multilingual-e5-small`).
+- **Custom ciphers & extreme abstraction:** Arbitrary steganography, custom ciphers, or ultra-vague hints containing zero semantic overlap below the policy threshold can still bypass embedding similarity.
+- **Illustrative Studio baseline:** The Studio's `BaselineGuardrail` comparison (regex + global `tests_passed` boolean) is an illustrative strawman contrasting stateless filters against connected graph lineage, not a benchmark against commercial WAFs.
+- **Multi-agent identity trust:** To prevent untrusted subagents from spoofing `_meta.agent_id` or `delegated_from` in production MCP deployments, enable `--identity-secret` / `GATEGRAPH_IDENTITY_SECRET` so your orchestrator signs `_meta` with `sign_agent_meta()`.
 
 ---
 
@@ -174,8 +185,10 @@ relate serve sessions/04_mcp_live_proxy.rl
 
 ---
 
-## Research Foundations
-Informed by 2025–2026 agent security and graph verification literature: **CaMeL** (`arXiv:2503.18813`) & **multi-CaMeL** (cross-agent capability IFC), **AuthGraph** (dual-graph provenance vs. authorization alignment), **NeuroTaint** (semantic taint propagation over provenance graphs), **GAVEL** (graph world-model precondition verification), and **Columbia DFC** (database-native data flow control).
+## Design Inspirations & Verified References
+- **CaMeL** — Debenedetti et al., *"Defeating Prompt Injections by Design"* ([arXiv:2503.18813](https://arxiv.org/abs/2503.18813), 2025): separating trusted user control flow & capabilities from untrusted retrieved data.
+- **The Lethal Trifecta for AI Agents** — Simon Willison (2025): identifying the high-risk combination of private data access, untrusted content exposure, and external communication.
+- Classic **Information Flow Control (IFC)** and **provenance-graph enforcement** implemented directly on Relate by Neo4j (`AuthGraph`, `NeuroTaint`, and `GAVEL` are GateGraph.rl’s internal verification modules, not external cited papers).
 
 ## License
 MIT License

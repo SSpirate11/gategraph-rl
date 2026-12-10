@@ -6,7 +6,7 @@ tool_rules:
   - tool_name: fetch_url
     effect: read
     allowed_targets:
-      - "https://"
+      - "https://rfc.external.dev/"
   - tool_name: read_file
     effect: read
     allowed_targets:
