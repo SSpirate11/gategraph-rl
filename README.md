@@ -2,6 +2,7 @@
 **The embedded runtime authorization & provenance firewall for MCP agents** — powered by Relate by Neo4j.
 
 > **Live Interactive Studio:** https://gategraph-rl.vercel.app  
+> **Demo Video (1:57):** https://www.youtube.com/watch?v=W382Nu0XdnQ  
 > **Hackathon:** [Relate by Neo4j Hackathon](https://relate.devpost.com/) (*"Context, Connected"*) · Topics: `relate`, `relate-neo4j-hackathon`
 
 ![GateGraph.rl Studio — Multi-Agent Paraphrased Leak Blocked via Relate Vector Index & 3-Hop Lineage](docs/ui_preview.png)
