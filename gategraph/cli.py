@@ -135,6 +135,7 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         db_path=args.db,
         downstream_cmd=downstream,
         reset_file=args.reset,
+        identity_secret=args.identity_secret,
     )
     proxy.run_stdio()
 
@@ -151,7 +152,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="gategraph",
-        description="GateGraph.rl — Embedded <1ms Dual-Graph Authorization & Semantic Taint Firewall",
+        description="GateGraph.rl — Embedded Authorization & Provenance Firewall for Agentic Systems",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -166,6 +167,11 @@ def main() -> None:
     p_proxy.add_argument("--policy", required=True, help="Path to IntentPolicy YAML")
     p_proxy.add_argument("--db", required=True, help="Path to persistent .rl store")
     p_proxy.add_argument("--reset", action="store_true", help="Reset .rl store before starting")
+    p_proxy.add_argument(
+        "--identity-secret",
+        default=None,
+        help="Optional HMAC-SHA256 secret to require cryptographically signed _meta agent identities",
+    )
     p_proxy.add_argument("downstream", nargs=argparse.REMAINDER, help="Downstream MCP server command after --")
     p_proxy.set_defaults(func=cmd_proxy)
 

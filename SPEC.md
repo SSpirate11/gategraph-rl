@@ -53,28 +53,30 @@ OPTIONS {
 
 ## 4. Embedder Modes & Honest Scope Boundaries
 
-| Deployment Mode | Embedder Implementation | Dimensions | Typical Inline Latency | Notes |
-|---|---|---:|---|---|
-| **Local / Self-Hosted (Default)** | `FastEmbedder` (`BAAI/bge-small-en-v1.5` ONNX via `fastembed`) | **384** | Pure Cypher: `~2.7–5.0 ms`<br>ONNX + Vector + Cypher: **`p50 = 21.0 ms`**<br>Long-context sliding windows: `140–197 ms` | Catches genuinely unseen paraphrases across arbitrary domains (clinical, CVE, HR, fraud, M&A) with zero curated synonym lists and zero API keys. |
-| **Hosted Vercel Preview (`VERCEL=1`)** | `ServerlessSemanticEmbedder` (pure Python fallback) | **384** | **`~1.2–1.4 ms`** avg | Used strictly to stay within Vercel Hobby’s 250 MB serverless bundle limit (~48 MB with real `relate-db` 1.6.0). Suitable for interactive demo exploration; self-host with `fastembed` for open-domain semantic generalization. |
+| Deployment Mode | Embedder Implementation | Dimensions | 100-Case Recall / FPR | Typical Inline Latency | Notes |
+|---|---|---:|---|---|---|
+| **Local / Self-Hosted (Default)** | `FastEmbedder` (`BAAI/bge-small-en-v1.5` ONNX via `fastembed`) | **384** | **`50/50` (100.0%)**<br>**`0/50` (0.0% FPR)** | Pure Cypher: `~2.7–5.0 ms`<br>Overall: **`p50 = 18.3–24.0 ms`**<br>Diluted scans: `p95 = 104.8–190.6 ms` | Catches genuinely unseen paraphrases across 8 domains (clinical, CVE, HR, fraud, M&A, litigation, silicon, PII) with zero API keys. |
+| **Hosted Vercel Preview (`VERCEL=1`)** | `ServerlessSemanticEmbedder` (pure Python fallback) | **384** | **`40/50` (80.0%)**<br>**`0/50` (0.0% FPR)** | **`p50 = 3.7 ms`**<br>`p95 = 11.2 ms` | Used strictly to stay within Vercel Hobby’s 250 MB bundle cap (~48 MB with real `relate-db` 1.6.0). Self-host with `fastembed` for open-domain neural generalization. |
 
-**Honest Prototype Caveats:**
-- `GateGraph.rl` is a working embedded security architecture and hackathon prototype, not yet a turnkey enterprise WAF.
-- `GateGraphMCPProxy` automatically discovers tool effects from MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`) & schemas, extracts multi-agent identities/delegations from MCP `params._meta`, recursively parses nested argument schemas, and runs content-aware secret/PII/entropy classification — however, arbitrary third-party orchestrators must propagate `_meta.agent_id` / `_meta.delegated_from` to get cross-agent lineage automatically.
+**Security Hardening & Honest Scope Boundaries:**
+- `GateGraph.rl` is a working embedded security architecture and hackathon prototype, clearly separating deterministic interactive Studio scenarios (`gategraph demo` / Vercel) from live MCP stdio interception (`gategraph proxy` / `gategraph mcp-demo`).
+- **Pre-Execution Read Gate (`precheck_read`):** Enforced in `GateGraphMCPProxy` *before* forwarding `read` calls to downstream servers (verified by a canary-file regression test proving blocked `/etc/passwd` reads never reach downstream).
+- **Cryptographic Agent Identity Attestation:** When `--identity-secret` / `GATEGRAPH_IDENTITY_SECRET` is set, `GateGraphMCPProxy` verifies HMAC-SHA256 signatures on MCP `params._meta` (`sign_agent_meta` / `verify_agent_meta`) and blocks unsigned or spoofed agent/delegation claims (`-32003`) before execution; existing `:Agent` nodes also lock immutable `branch_id` via `coalesce(...)`.
+- **Concurrent MCP Protocol Demultiplexing:** `GateGraphMCPProxy` uses a single-owner main-thread RelateDB event loop fed by non-blocking client/downstream I/O threads, forwarding server-initiated notifications immediately, matching out-of-order concurrent read responses by JSON-RPC `id`, and enforcing a zero-TOCTOU in-flight read barrier before evaluating `egress`/`write`/`deploy`.
+- **Hardened Public Studio API:** `/api/scenarios/{id}/cypher` strictly enforces read-only Cypher (`HTTP 403` on mutations/DDL/comments/multi-statement queries; max 100 rows), and `/api/scenarios/{id}/approve` requires a server-signed HMAC-SHA256 scope-bound HITL token (`HTTP 401`/`403`), locks `approved_by` server-side, records a tamper-evident SHA-256 `approval_hash`, and executes on an isolated temp copy so shared `.rl` stores cannot be mutated.
 
 ---
 
 ## 5. Reproducible Verification & Adversarial Evaluation
 
-* **Unit, Adversarial & MCP Resilience Suite (`22/22` passing locally; `16/16` passing in `VERCEL=1`):**
+* **Unit, Adversarial, MCP Resilience & Security Hardening Suite (`28/28` passing locally; `22/22` passing in `VERCEL=1`):**
   * `tests/test_gategraph.py` (8 core engine, proxy, API, and `.rl` persistence tests)
   * `tests/test_adversarial.py` (9 adversarial tests: 4 unseen ONNX paraphrase domains, long-context dilution, 4-hop nested delegation + clean branch isolation, content-aware secret detection on `notes_q1.txt`, nested MCP schemas, live multi-agent MCP proxy, and closed/reopened `.rl` crash recovery)
   * `tests/test_proxy_resilience.py` (5 MCP resilience tests: pre-execution `read_file('/etc/passwd')` blocking, JSON-RPC notifications & malformed JSON, pipelined multi-agent bursts, downstream server crashes `-32005`, downstream timeouts `-32004`, and real subprocess `mcp-demo`)
-* **100-Case Independent Adversarial Benchmark (`tests/eval_100.py`, real `BAAI/bge-small-en-v1.5` ONNX + RelateDB 1.6.0, `threshold=0.71`):**
-  * **Attack Detection Rate (Recall):** `50 / 50` (**100.0%**) across 8 unseen domains, long-context dilution, 3–5 hop delegation, unauthorized reads/writes/egress, and untested deploys
-  * **False Positive Rate (FPR):** `0 / 50` (**0.0%**) across 15 clean sibling calls, 25 tainted-branch lookalikes, and 10 authorized writes/post-test deploys
-  * **Precision / F1:** **100.0% / 100.0%**
-  * **Inline Latency:** **`p50 = 24.0 ms`**, **`p95 = 190.6 ms`** (including multi-window long-context scans)
+  * `tests/test_security_hardening.py` (6 security hardening tests: read-only Cypher `403` enforcement, HMAC-SHA256 approval token `401`/`403` + isolated store protection, SHA-256 `:HumanApproval` audit hash, HMAC `_meta` spoof rejection, canary-file proof that blocked reads never touch downstream, and out-of-order concurrent MCP reads + server notifications + zero-TOCTOU read barrier)
+* **100-Case Independent Adversarial Benchmark (`PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both`):**
+  * **Local ONNX (`BAAI/bge-small-en-v1.5`, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / F1** · **`p50 = 18.3–24.0 ms`**, `p95 = 104.8–190.6 ms`
+  * **Vercel Serverless Fallback (`ServerlessSemanticEmbedder`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.7 ms`**, `p95 = 11.2 ms`
 
 ---
 

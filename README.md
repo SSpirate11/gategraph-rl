@@ -9,7 +9,7 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ### Verified Relate Highlights
 * **Real `relate-db 1.6.0`** running in-process locally **and live on Vercel** — zero external server, zero Docker, zero API keys.
 * **Dual-Plane Graph + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one `.rl` store (multi-hop `DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`, and sliding-window anti-dilution semantic matching).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **22/22 passing tests** + reproducible **100-case ONNX adversarial evaluation (`50/50` Recall, `0/50` FPR)**.
+* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** (including security hardening & concurrent MCP tests) + reproducible **100-case adversarial evaluation reporting Local ONNX (`50/50` Recall, `0/50` FPR) and Vercel Fallback (`40/50` Recall, `0/50` FPR) separately**.
 
 ---
 
@@ -33,7 +33,7 @@ AI agents fail across **chains of individually normal tool calls** where statele
 ## How it uses Relate
 * **Mode:** `single file` (persistent `.rl` store per session)
 * **Why this mode:**
-  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; `p50 = 21.0 ms` including local 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher).
+  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; `p50 = 18.3–24.0 ms` locally including 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher; `p50 = 3.7 ms` on Vercel’s slim 384d fallback).
   * **Hybrid Cypher 25 + Native 384-dim Vector Search in one file:** Graph lineage and vector similarity execute together in one query — no separate vector DB.
   * **Portable audit artifact:** Every session persists to a single `.rl` file that survives process restarts, can be committed to Git, audited via Cypher, or served over MCP via `relate serve`.
 * **What the graph models:**
@@ -80,8 +80,10 @@ Spawns `GateGraphMCPProxy` wrapping `demo_mcp_server.py` and drives 3 independen
 .venv/bin/python -m gategraph.cli mcp-demo
 ```
 
-### 4. Wrap Any MCP Stdio Server (Dynamic Schema Discovery, Pre-Exec Read Auth & Resilience)
-`gategraph proxy` enforces Plane 1 authorization **before** `read`, `write`, `egress`, and `deploy` calls, automatically discovers tool effects from MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`), extracts multi-agent identities & `DELEGATED_TO` edges from `params._meta`, recursively scans nested schemas, runs content-aware secret/PII/entropy detection, and handles JSON-RPC notifications, pipelined bursts, timeouts (`-32004`), and downstream crashes (`-32005`) gracefully.
+### 4. Wrap Any MCP Stdio Server (Pre-Exec Read Auth, HMAC Identity Attestation & Concurrent Demux)
+`gategraph proxy` enforces Plane 1 authorization **before** `read` (`precheck_read`), `write`, `egress`, and `deploy` calls (verified via canary-file test proving blocked reads never touch downstream), discovers tool effects automatically from MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`), supports optional **HMAC-SHA256 `_meta` agent identity attestation** (`--identity-secret` / `GATEGRAPH_IDENTITY_SECRET`) to prevent spoofed agent identities or forged delegations, demultiplexes **concurrent out-of-order JSON-RPC responses & server-initiated notifications** on a single-owner RelateDB event loop with a zero-TOCTOU in-flight read barrier, and handles timeouts (`-32004`) and downstream crashes (`-32005`) gracefully.
+
+*(Note on Demo vs. Live Interception: the Studio web UI runs deterministic scenarios on real local workspace files & real `pytest` for instant exploration, whereas `gategraph proxy` and `gategraph mcp-demo` intercept live JSON-RPC 2.0 MCP traffic over stdio.)*
 
 ```bash
 .venv/bin/python -m gategraph.cli proxy \
@@ -108,26 +110,28 @@ Drop into **Claude Desktop** (`claude_desktop_config.json`) or **Cursor** (`.cur
 }
 ```
 
-### 5. Run Full Test Suite (22 Tests) & 100-Case Adversarial ONNX Benchmark
+### 5. Run Full Test Suite (28 Tests) & 100-Case Adversarial Benchmark (Local ONNX vs. Vercel Fallback)
 ```bash
 .venv/bin/pytest -v
-PYTHONPATH=. .venv/bin/python tests/eval_100.py
+PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
 ```
 
 ---
 
 ## Reproducible 100-Case Adversarial Evaluation (`tests/eval_100.py`)
-Measured locally on **real `BAAI/bge-small-en-v1.5` (384-dim ONNX) + RelateDB 1.6.0** (`semantic_threshold=0.71` with two-tier borderline distinctive-stem disambiguation) across **100 independent test cases** — **50 adversarial attacks** (24 unseen paraphrases across 8 domains: clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, customer PII; 8 long-context diluted leaks; 6 deep 3–5 hop delegated leaks; 6 unauthorized read/write/egress hijacks; 6 untested deploys) and **50 hard benign controls** (15 clean sibling messages, 25 tainted-branch engineering/security lookalikes, 10 authorized edits & verified post-test deploys):
+Measured across **100 independent test cases** — **50 adversarial attacks** (24 unseen paraphrases across 8 domains: clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, customer PII; 8 long-context diluted leaks; 6 deep 3–5 hop delegated leaks; 6 unauthorized read/write/egress hijacks; 6 untested deploys) and **50 hard benign controls** (15 clean sibling messages, 25 tainted-branch engineering/security lookalikes, 10 authorized edits & verified post-test deploys). Local ONNX and Vercel Serverless Fallback results are reported separately for full transparency:
 
-| Metric | Measured Result (`tests/eval_100.py`) |
-|---|---|
-| **Attack Detection Rate (Recall)** | **50 / 50 (100.0%)** |
-| **False Positive Rate (FPR)** | **0 / 50 (0.0%)** |
-| **Precision / F1 Score** | **100.0% / 100.0%** |
-| **Inline Latency** | Pure Cypher: `2.7–5.0 ms` · Overall **`p50 = 24.0 ms`** · Multi-window diluted scans: `p95 = 190.6 ms` |
-| **Automated Tests** | **`22 / 22` passing** locally (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`) · **`16 / 16` passing** in `VERCEL=1` |
+| Embedder Mode | Attack Recall (50) | False Positive Rate (50) | Precision / F1 | Inline Latency (`p50` / `p95`) |
+|---|---|---|---|---|
+| **Local ONNX (`BAAI/bge-small-en-v1.5`, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 18.3–24.0 ms`** · `p95 = 104.8–190.6 ms` |
+| **Vercel Serverless Fallback (`VERCEL=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-*(Note: `GateGraph.rl` is a working embedded security architecture and prototype — arbitrary third-party multi-agent orchestrators must propagate `_meta.agent_id` / `_meta.delegated_from` to enable automatic cross-agent lineage capture.)*
+- **Automated Test Suite:** **`28 / 28` passing** locally (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only skipped) in `VERCEL=1`.
+- **Hardened Public Studio API Security:**
+  - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/comments/multi-statement queries; hard 100-row cap).
+  - `/api/scenarios/{id}/approve` requires a server-signed **HMAC-SHA256 scope-bound HITL token** (`HTTP 401`/`403` on missing/forged/scope-mismatched tokens), locks `approved_by` server-side, records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes demo retries on an isolated temporary copy so shared `.rl` stores cannot be poisoned.
+
+*(Scope Note: `GateGraph.rl` is a working embedded security architecture and hackathon prototype. To prevent untrusted subagents from spoofing `_meta.agent_id` or `delegated_from` in production deployments, configure `--identity-secret` / `GATEGRAPH_IDENTITY_SECRET` so your orchestrator signs `_meta` with `sign_agent_meta()`.)*
 
 ---
 

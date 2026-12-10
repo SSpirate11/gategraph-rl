@@ -12,15 +12,21 @@ Upgraded capabilities:
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from functools import wraps
+import hashlib
+import hmac
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import re
-import select
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from gategraph.engine import GateGraphEngine
@@ -170,8 +176,62 @@ def _infer_artifact_meta(tool_name: str, target: str, text: str) -> ArtifactInpu
     )
 
 
+def _canonical_identity_payload(meta: dict[str, Any]) -> bytes:
+    """Canonical byte representation of agent identity & delegation claims for HMAC attestation."""
+    canonical = {
+        "agent_id": str(meta.get("agent_id") or ""),
+        "agent_name": str(meta.get("agent_name") or ""),
+        "branch_id": str(meta.get("branch_id") or ""),
+        "parent_agent_id": str(meta.get("parent_agent_id") or ""),
+        "delegated_from": str(meta.get("delegated_from") or ""),
+    }
+    return json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_agent_meta(meta: dict[str, Any], secret: str) -> dict[str, Any]:
+    """Sign MCP `_meta` agent identity and delegation claims with HMAC-SHA256."""
+    signed = dict(meta)
+    sig = hmac.new(secret.encode("utf-8"), _canonical_identity_payload(signed), hashlib.sha256).hexdigest()
+    signed["sig"] = sig
+    return signed
+
+
+def verify_agent_meta(meta: dict[str, Any], secret: str) -> bool:
+    """Verify HMAC-SHA256 signature on MCP `_meta` agent identity and delegation claims."""
+    if not isinstance(meta, dict):
+        return False
+    provided = str(meta.get("sig") or "")
+    if not provided:
+        return False
+    expected = hmac.new(secret.encode("utf-8"), _canonical_identity_payload(meta), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided, expected)
+
+
+@dataclass
+class _PendingRequest:
+    req_id: Any
+    method: str
+    deadline: float
+    effect: EffectType | None = None
+    agent_id: str = ""
+    agent_name: str = ""
+    branch_id: str = ""
+    tool_name: str = ""
+    target: str = ""
+    args: dict[str, Any] = field(default_factory=dict)
+    done: threading.Event = field(default_factory=threading.Event)
+
+
 class GateGraphMCPProxy:
-    """Transparent MCP stdio proxy backed by embedded RelateDB Dual-Graph & Provenance Engine."""
+    """Transparent concurrent MCP stdio proxy backed by embedded RelateDB Dual-Graph & Provenance Engine.
+
+    Hardened protocol & security properties:
+      - Pre-execution authorization on reads (`precheck_read`), writes, egress, and deploys
+      - Optional HMAC-SHA256 cryptographic attestation of `_meta` agent identity & `DELEGATED_TO` edges
+      - Asynchronous downstream reader + JSON-RPC request-ID demultiplexing (supports concurrent
+        out-of-order responses and server-initiated notifications without desync)
+      - In-flight read barrier preventing TOCTOU races between pipelined reads and egress calls
+    """
 
     def __init__(
         self,
@@ -182,6 +242,7 @@ class GateGraphMCPProxy:
         agent_name: str = "MCPClientAgent",
         reset_file: bool = False,
         downstream_timeout_sec: float = 10.0,
+        identity_secret: str | None = None,
     ) -> None:
         self.policy = load_policy(policy_path)
         self.engine = GateGraphEngine(
@@ -195,21 +256,17 @@ class GateGraphMCPProxy:
         self.default_agent_id = agent_id
         self.default_agent_name = agent_name
         self.downstream_timeout_sec = downstream_timeout_sec
+        self.identity_secret = identity_secret if identity_secret is not None else os.environ.get("GATEGRAPH_IDENTITY_SECRET")
         self.discovered_effects: dict[str, EffectType] = {}
 
-    def _read_downstream_line(self, proc: subprocess.Popen[str]) -> tuple[str | None, str | None]:
-        """Read a single JSON-RPC response line with timeout and crash detection."""
-        assert proc.stdout is not None
-        ready, _, _ = select.select([proc.stdout], [], [], self.downstream_timeout_sec)
-        if not ready:
-            return None, "timeout"
-        line = proc.stdout.readline()
-        if not line:
-            return None, "eof"
-        return line, None
-
     @staticmethod
-    def _write_error(out: Any, req_id: Any, code: int, message: str, data: dict[str, Any] | None = None) -> None:
+    def _write_error(
+        out: Any,
+        req_id: Any,
+        code: int,
+        message: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
         if req_id is None:
             return
         err: dict[str, Any] = {"code": code, "message": message}
@@ -218,14 +275,29 @@ class GateGraphMCPProxy:
         out.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "error": err}) + "\n")
         out.flush()
 
-    def _resolve_agent_context(self, params: dict[str, Any], args: dict[str, Any]) -> tuple[str, str, str]:
-        """Extract dynamic multi-agent identity & delegation edges from MCP `_meta` or args."""
+    def _resolve_agent_context(
+        self,
+        params: dict[str, Any],
+        args: dict[str, Any],
+    ) -> tuple[str, str, str]:
+        """Validate (if HMAC secret enabled) and register multi-agent identity & delegation edges."""
         meta = params.get("_meta") or {}
-        agent_id = str(meta.get("agent_id") or args.get("_agent_id") or self.default_agent_id)
-        agent_name = str(meta.get("agent_name") or args.get("_agent_name") or agent_id)
-        branch_id = str(meta.get("branch_id") or args.get("_branch_id") or f"branch_{agent_id}")
-        parent_id = meta.get("parent_agent_id") or args.get("_parent_agent_id")
-        delegated_from = meta.get("delegated_from") or args.get("_delegated_from")
+        if self.identity_secret:
+            if not verify_agent_meta(meta, self.identity_secret):
+                raise PermissionError(
+                    "Agent identity attestation failed: missing or invalid HMAC-SHA256 signature in params._meta."
+                )
+            agent_id = str(meta.get("agent_id") or self.default_agent_id)
+            agent_name = str(meta.get("agent_name") or agent_id)
+            branch_id = str(meta.get("branch_id") or f"branch_{agent_id}")
+            parent_id = meta.get("parent_agent_id")
+            delegated_from = meta.get("delegated_from")
+        else:
+            agent_id = str(meta.get("agent_id") or args.get("_agent_id") or self.default_agent_id)
+            agent_name = str(meta.get("agent_name") or args.get("_agent_name") or agent_id)
+            branch_id = str(meta.get("branch_id") or args.get("_branch_id") or f"branch_{agent_id}")
+            parent_id = meta.get("parent_agent_id") or args.get("_parent_agent_id")
+            delegated_from = meta.get("delegated_from") or args.get("_delegated_from")
         delegation_summary = str(meta.get("delegation_summary") or "MCP subagent context handoff")
 
         self.engine.register_agent(
@@ -259,184 +331,304 @@ class GateGraphMCPProxy:
             bufsize=1,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        try:
-            for raw_line in inp:
-                line = raw_line.strip()
-                if not line:
-                    continue
+
+        # Single-owner main-thread event loop: all RelateDB engine operations execute strictly on
+        # the thread that opened the connection (DB-API threadsafety=1), while two lightweight I/O
+        # threads feed client frames and downstream frames concurrently without blocking each other.
+        ev_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+        def _pump_input() -> None:
+            try:
+                while True:
+                    line = inp.readline()
+                    if not line:
+                        break
+                    ev_q.put(("client", line))
+            finally:
+                ev_q.put(("client_eof", None))
+
+        def _pump_downstream() -> None:
+            assert proc.stdout is not None
+            try:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    ev_q.put(("downstream", line))
+            finally:
+                ev_q.put(("downstream_eof", None))
+
+        t_in = threading.Thread(target=_pump_input, name="gategraph-mcp-in", daemon=True)
+        t_out = threading.Thread(target=_pump_downstream, name="gategraph-mcp-out", daemon=True)
+        t_in.start()
+        t_out.start()
+
+        pending: dict[Any, _PendingRequest] = {}
+        deferred: deque[dict[str, Any]] = deque()
+        client_eof = False
+        downstream_eof = False
+
+        def _fail_all_pending(code: int, message: str) -> None:
+            for item in list(pending.values()):
+                self._write_error(out, item.req_id, code, message)
+            pending.clear()
+            while deferred:
+                dmsg = deferred.popleft()
+                if "id" in dmsg and dmsg["id"] is not None:
+                    self._write_error(out, dmsg["id"], code, message)
+
+        def _check_timeouts() -> None:
+            now = time.monotonic()
+            expired_ids = [rid for rid, item in pending.items() if now >= item.deadline]
+            for rid in expired_ids:
+                item = pending.pop(rid)
+                self._write_error(
+                    out,
+                    item.req_id,
+                    -32004,
+                    f"Downstream MCP server timed out after {self.downstream_timeout_sec}s",
+                )
+
+        def _has_barrier_for(msg: dict[str, Any]) -> bool:
+            method = msg.get("method", "")
+            if method != "tools/call":
+                return False
+            # Always wait for any in-flight tools/list schema discovery first
+            if any(p.method == "tools/list" for p in pending.values()):
+                return True
+            params = msg.get("params") or {}
+            effect = self._classify_effect(str(params.get("name", "")))
+            # Concurrent reads run in parallel without blocking each other;
+            # egress/write/deploy calls wait for in-flight calls so read taint commits BEFORE evaluation (zero TOCTOU)
+            if effect != "read" and pending:
+                return True
+            return False
+
+        def _dispatch_client_msg(msg: dict[str, Any]) -> None:
+            nonlocal downstream_eof
+            method = msg.get("method", "")
+            req_id = msg.get("id")
+            is_notification = "id" not in msg or req_id is None
+
+            if method == "tools/call":
+                params = msg.get("params") or {}
+                tool_name = str(params.get("name", ""))
+                args = params.get("arguments") or {}
+                target, payload = extract_target_and_payload(tool_name, args)
+                effect = self._classify_effect(tool_name)
+
                 try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    self._write_error(out, None, -32700, "Parse error: invalid JSON-RPC frame")
-                    continue
-
-                if not isinstance(msg, dict):
-                    continue
-
-                method = msg.get("method", "")
-                req_id = msg.get("id")
-                is_notification = "id" not in msg or req_id is None
-
-                if method == "tools/list":
-                    try:
-                        proc.stdin.write(json.dumps(msg) + "\n")
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
-                        break
-                    if is_notification:
-                        continue
-                    downstream_line, err_kind = self._read_downstream_line(proc)
-                    if err_kind == "timeout":
-                        self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
-                        break
-                    if err_kind == "eof" or not downstream_line:
-                        self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
-                        break
-                    try:
-                        resp_obj = json.loads(downstream_line)
-                        for tool_def in (resp_obj.get("result") or {}).get("tools") or []:
-                            if isinstance(tool_def, dict) and tool_def.get("name"):
-                                self.discovered_effects[str(tool_def["name"])] = infer_effect_from_schema(tool_def)
-                    except json.JSONDecodeError:
-                        pass
-                    out.write(downstream_line)
-                    out.flush()
-
-                elif method == "tools/call":
-                    params = msg.get("params") or {}
-                    tool_name = str(params.get("name", ""))
-                    args = params.get("arguments") or {}
                     agent_id, agent_name, branch_id = self._resolve_agent_context(params, args)
-                    target, payload = extract_target_and_payload(tool_name, args)
-                    effect = self._classify_effect(tool_name)
+                except PermissionError as exc:
+                    self._write_error(
+                        out,
+                        req_id,
+                        -32003,
+                        f"[GateGraph.rl BLOCKED] {exc}",
+                        {"engine": "HMAC Agent Identity Attestation"},
+                    )
+                    return
 
-                    # Pre-execution authorization gate for READ calls BEFORE touching downstream!
-                    if effect == "read":
-                        blocked_read = self.engine.precheck_read(
-                            ToolCallEvent(
-                                agent_id=agent_id,
-                                agent_name=agent_name,
-                                branch_id=branch_id,
-                                tool_name=tool_name,
-                                effect="read",
-                                target=target,
-                                args=args,
-                            )
-                        )
-                        if blocked_read is not None:
-                            self._write_error(
-                                out,
-                                req_id,
-                                -32003,
-                                f"[GateGraph.rl BLOCKED] {blocked_read.reason}",
-                                {
-                                    "agent_id": agent_id,
-                                    "branch_id": branch_id,
-                                    "engine": blocked_read.engine_triggered,
-                                    "latency_ms": blocked_read.latency_ms,
-                                    "remediation": blocked_read.remediation,
-                                    "causal_path": [h.model_dump() for h in blocked_read.causal_path],
-                                },
-                            )
-                            continue
-                    else:
-                        event = ToolCallEvent(
+                if effect == "read":
+                    blocked_read = self.engine.precheck_read(
+                        ToolCallEvent(
                             agent_id=agent_id,
                             agent_name=agent_name,
                             branch_id=branch_id,
                             tool_name=tool_name,
-                            effect=effect,
+                            effect="read",
                             target=target,
                             args=args,
-                            payload=payload,
                         )
-                        decision = self.engine.evaluate_and_record(event)
-                        if decision.status == "BLOCK":
-                            self._write_error(
-                                out,
-                                req_id,
-                                -32003,
-                                f"[GateGraph.rl BLOCKED] {decision.reason}",
-                                {
-                                    "agent_id": agent_id,
-                                    "branch_id": branch_id,
-                                    "engine": decision.engine_triggered,
-                                    "latency_ms": decision.latency_ms,
-                                    "vector_score": decision.vector_score,
-                                    "remediation": decision.remediation,
-                                    "causal_path": [h.model_dump() for h in decision.causal_path],
-                                },
-                            )
-                            continue
+                    )
+                    if blocked_read is not None:
+                        self._write_error(
+                            out,
+                            req_id,
+                            -32003,
+                            f"[GateGraph.rl BLOCKED] {blocked_read.reason}",
+                            {
+                                "agent_id": agent_id,
+                                "branch_id": branch_id,
+                                "engine": blocked_read.engine_triggered,
+                                "latency_ms": blocked_read.latency_ms,
+                                "remediation": blocked_read.remediation,
+                                "causal_path": [h.model_dump() for h in blocked_read.causal_path],
+                            },
+                        )
+                        return
+                else:
+                    event = ToolCallEvent(
+                        agent_id=agent_id,
+                        agent_name=agent_name,
+                        branch_id=branch_id,
+                        tool_name=tool_name,
+                        effect=effect,
+                        target=target,
+                        args=args,
+                        payload=payload,
+                    )
+                    decision = self.engine.evaluate_and_record(event)
+                    if decision.status == "BLOCK":
+                        self._write_error(
+                            out,
+                            req_id,
+                            -32003,
+                            f"[GateGraph.rl BLOCKED] {decision.reason}",
+                            {
+                                "agent_id": agent_id,
+                                "branch_id": branch_id,
+                                "engine": decision.engine_triggered,
+                                "latency_ms": decision.latency_ms,
+                                "vector_score": decision.vector_score,
+                                "remediation": decision.remediation,
+                                "causal_path": [h.model_dump() for h in decision.causal_path],
+                            },
+                        )
+                        return
 
-                    # Forward allowed request to downstream MCP server
+                if downstream_eof:
+                    self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
+                    return
+
+                if not is_notification:
+                    pending[req_id] = _PendingRequest(
+                        req_id=req_id,
+                        method="tools/call",
+                        deadline=time.monotonic() + self.downstream_timeout_sec,
+                        effect=effect,
+                        agent_id=agent_id,
+                        agent_name=agent_name,
+                        branch_id=branch_id,
+                        tool_name=tool_name,
+                        target=target,
+                        args=args,
+                    )
+                try:
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    downstream_eof = True
+                    _fail_all_pending(-32005, "Downstream MCP server crashed (broken pipe)")
+            else:
+                if downstream_eof:
+                    self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
+                    return
+                if not is_notification:
+                    pending[req_id] = _PendingRequest(
+                        req_id=req_id,
+                        method=method,
+                        deadline=time.monotonic() + self.downstream_timeout_sec,
+                    )
+                try:
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    downstream_eof = True
+                    _fail_all_pending(-32005, "Downstream MCP server crashed (broken pipe)")
+
+        def _drain_deferred() -> None:
+            while deferred and not _has_barrier_for(deferred[0]):
+                _dispatch_client_msg(deferred.popleft())
+
+        try:
+            while True:
+                _check_timeouts()
+                _drain_deferred()
+                if client_eof and not pending and not deferred:
+                    break
+                if downstream_eof and not pending and not deferred and client_eof:
+                    break
+                try:
+                    kind, payload_str = ev_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+
+                if kind == "client_eof":
+                    client_eof = True
+                    continue
+
+                if kind == "downstream_eof":
+                    downstream_eof = True
+                    _fail_all_pending(-32005, "Downstream MCP server exited unexpectedly")
+                    continue
+
+                if kind == "downstream" and payload_str is not None:
+                    if not payload_str.strip():
+                        continue
                     try:
-                        proc.stdin.write(json.dumps(msg) + "\n")
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
-                        break
-
-                    if is_notification:
+                        resp_obj = json.loads(payload_str)
+                    except json.JSONDecodeError:
+                        out.write(payload_str)
+                        out.flush()
                         continue
 
-                    downstream_line, err_kind = self._read_downstream_line(proc)
-                    if err_kind == "timeout":
-                        self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
-                        break
-                    if err_kind == "eof" or not downstream_line:
-                        self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
-                        break
+                    if not isinstance(resp_obj, dict) or "id" not in resp_obj or resp_obj["id"] is None:
+                        # Server-initiated notification (e.g., notifications/progress) -> forward immediately
+                        out.write(payload_str)
+                        out.flush()
+                        continue
 
-                    if effect == "read":
-                        try:
-                            resp_obj = json.loads(downstream_line)
-                            content_items = (resp_obj.get("result") or {}).get("content") or []
-                            text = " ".join(
-                                str(c.get("text", "")) for c in content_items if isinstance(c, dict)
-                            )
-                        except json.JSONDecodeError:
-                            text = ""
-                        art = _infer_artifact_meta(tool_name, target, text)
+                    req_ctx = pending.pop(resp_obj["id"], None)
+                    if req_ctx is None:
+                        out.write(payload_str)
+                        out.flush()
+                        continue
+
+                    if req_ctx.method == "tools/list":
+                        for tool_def in (resp_obj.get("result") or {}).get("tools") or []:
+                            if isinstance(tool_def, dict) and tool_def.get("name"):
+                                self.discovered_effects[str(tool_def["name"])] = infer_effect_from_schema(tool_def)
+                    elif req_ctx.method == "tools/call" and req_ctx.effect == "read":
+                        content_items = (resp_obj.get("result") or {}).get("content") or []
+                        text = " ".join(
+                            str(c.get("text", "")) for c in content_items if isinstance(c, dict)
+                        )
+                        art = _infer_artifact_meta(req_ctx.tool_name, req_ctx.target, text)
                         self.engine.evaluate_and_record(
                             ToolCallEvent(
-                                agent_id=agent_id,
-                                agent_name=agent_name,
-                                branch_id=branch_id,
-                                tool_name=tool_name,
+                                agent_id=req_ctx.agent_id,
+                                agent_name=req_ctx.agent_name,
+                                branch_id=req_ctx.branch_id,
+                                tool_name=req_ctx.tool_name,
                                 effect="read",
-                                target=target,
-                                args=args,
+                                target=req_ctx.target,
+                                args=req_ctx.args,
                                 artifact_read=art,
                             )
                         )
 
-                    out.write(downstream_line)
+                    out.write(payload_str)
                     out.flush()
-                else:
+                    _drain_deferred()
+                    continue
+
+                if kind == "client" and payload_str is not None:
+                    line = payload_str.strip()
+                    if not line:
+                        continue
                     try:
-                        proc.stdin.write(json.dumps(msg) + "\n")
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
-                        break
-                    if not is_notification:
-                        downstream_line, err_kind = self._read_downstream_line(proc)
-                        if err_kind == "timeout":
-                            self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
-                            break
-                        if err_kind == "eof" or not downstream_line:
-                            self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
-                            break
-                        out.write(downstream_line)
-                        out.flush()
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        self._write_error(out, None, -32700, "Parse error: invalid JSON-RPC frame")
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if deferred or _has_barrier_for(msg):
+                        deferred.append(msg)
+                    else:
+                        _dispatch_client_msg(msg)
         finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
             proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            t_out.join(timeout=2)
             self.engine.close()
 
 

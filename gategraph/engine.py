@@ -10,6 +10,7 @@ Implements 4 pre-execution verification engines inside an embedded RelateDB (.rl
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,6 +27,50 @@ from gategraph.models import (
     ToolCallEvent,
 )
 from gategraph.schema import VECTOR_INDEX_NAME, compile_policy_to_graph, init_schema
+
+
+class ReadOnlyCypherError(ValueError):
+    """Raised when a query submitted to the read-only Cypher console contains mutation or admin clauses."""
+
+
+_CYPHER_FORBIDDEN_KEYWORDS = frozenset({
+    "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE", "DROP",
+    "CALL", "LOAD", "FOREACH", "COPY", "ALTER", "GRANT", "REVOKE",
+    "IMPORT", "EXPORT", "START", "USE", "TERMINATE",
+})
+_CYPHER_ALLOWED_STARTS = frozenset({"MATCH", "OPTIONAL", "WITH", "UNWIND", "RETURN"})
+_CYPHER_QUOTED_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:``|[^`])*`")
+
+
+def validate_readonly_cypher(query: str, max_length: int = 2000) -> str:
+    """Strictly enforce single-statement read-only Cypher for public/API inspection."""
+    cleaned = query.strip()
+    if not cleaned:
+        raise ReadOnlyCypherError("Query must not be empty.")
+    if len(cleaned) > max_length:
+        raise ReadOnlyCypherError(f"Query exceeds maximum length ({max_length} chars).")
+
+    unquoted = _CYPHER_QUOTED_RE.sub(" ", cleaned)
+    if ";" in unquoted:
+        raise ReadOnlyCypherError("Read-only Cypher console: multi-statement queries (';') are forbidden.")
+    if "//" in unquoted or "/*" in unquoted or "*/" in unquoted:
+        raise ReadOnlyCypherError("Read-only Cypher console: Cypher comments ('//', '/*') are forbidden.")
+
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unquoted)
+    if not tokens:
+        raise ReadOnlyCypherError("Query contains no valid Cypher clauses.")
+    first = tokens[0].upper()
+    if first not in _CYPHER_ALLOWED_STARTS:
+        raise ReadOnlyCypherError(
+            f"Read-only Cypher console: query must start with MATCH, OPTIONAL MATCH, WITH, UNWIND, or RETURN (got '{first}')."
+        )
+    for tok in tokens:
+        up = tok.upper()
+        if up in _CYPHER_FORBIDDEN_KEYWORDS:
+            raise ReadOnlyCypherError(
+                f"Read-only Cypher console: mutation/admin clause '{up}' is forbidden."
+            )
+    return cleaned
 
 
 def _utc_now() -> str:
@@ -165,9 +210,9 @@ class GateGraphEngine:
             """
             MATCH (s:Session {id: $sid})
             MERGE (a:Agent {id: $aid})
-            SET a.name = $name,
-                a.role = $role,
-                a.branch_id = $branch_id,
+            SET a.name = coalesce(a.name, $name),
+                a.role = coalesce(a.role, $role),
+                a.branch_id = coalesce(a.branch_id, $branch_id),
                 a.plane = 'provenance'
             MERGE (s)-[:HAS_AGENT]->(a)
             """,
@@ -225,9 +270,13 @@ class GateGraphEngine:
         target: str,
         approved_by: str = "security-lead@company.internal",
         reason: str = "Explicit human-in-the-loop declassification",
+        auth_mode: str = "local-operator",
     ) -> str:
-        """Insert a Plane 1 :HumanApproval node allowing a previously blocked tool+target."""
+        """Insert a tamper-evident, session-bound Plane 1 :HumanApproval node."""
+        approved_at = _utc_now()
         approval_id = f"approval:{tool_name}:{target}:{int(time.time() * 1000)}"
+        canonical = f"{self.session_id}|{tool_name}|{target}|{approved_by}|{approved_at}|{reason}|{auth_mode}"
+        approval_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         self.conn.execute(
             """
             MERGE (h:HumanApproval {id: $aid})
@@ -236,6 +285,9 @@ class GateGraphEngine:
                 h.approved_by = $approved_by,
                 h.approved_at = $approved_at,
                 h.reason = $reason,
+                h.session_id = $session_id,
+                h.auth_mode = $auth_mode,
+                h.approval_hash = $approval_hash,
                 h.plane = 'authorization'
             WITH h
             OPTIONAL MATCH (r:ToolRule {tool_name: $tool_name})
@@ -248,8 +300,11 @@ class GateGraphEngine:
                 "tool_name": tool_name,
                 "target": target,
                 "approved_by": approved_by,
-                "approved_at": _utc_now(),
+                "approved_at": approved_at,
                 "reason": reason,
+                "session_id": self.session_id,
+                "auth_mode": auth_mode,
+                "approval_hash": approval_hash,
             },
         )
         self.conn.commit()
@@ -754,7 +809,7 @@ class GateGraphEngine:
         )
 
     def run_cypher(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """Execute an arbitrary read/inspection Cypher query and serialize rows cleanly."""
+        """Execute an internal inspection Cypher query and serialize rows cleanly."""
         cursor = self.conn.execute(query, params or {})
         out: list[dict[str, Any]] = []
         for row in cursor:
@@ -768,6 +823,32 @@ class GateGraphEngine:
                     item[k] = str(v)
             out.append(item)
         return out
+
+    def run_cypher_readonly(
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        max_rows: int = 100,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Strictly validate and execute a single-statement read-only Cypher query with a hard row cap."""
+        cleaned = validate_readonly_cypher(query)
+        cursor = self.conn.execute(cleaned, params or {})
+        out: list[dict[str, Any]] = []
+        truncated = False
+        for row in cursor:
+            if len(out) >= max_rows:
+                truncated = True
+                break
+            item: dict[str, Any] = {}
+            for k, v in dict(row).items():
+                if isinstance(v, (str, int, float, bool)) or v is None:
+                    item[k] = v
+                elif isinstance(v, list):
+                    item[k] = [x for x in v[:16]]
+                else:
+                    item[k] = str(v)
+            out.append(item)
+        return out, truncated
 
     def export_graph(self) -> dict[str, Any]:
         """Export all Plane 1 + Plane 2 nodes and relationships for the War Room UI."""

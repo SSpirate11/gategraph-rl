@@ -1022,6 +1022,7 @@
         body: JSON.stringify({
           agent_id: ev.agent_id, agent_name: ev.agent_name, branch_id: ev.branch_id,
           tool_name: ev.tool_name, effect: ev.effect, target: ev.target, payload: ev.payload,
+          approval_token: st.hitl_token || null,
         }),
       });
       currentData.steps.push({
@@ -1067,6 +1068,7 @@
         event: { ...ref.event, tool_name: gg.tool_name, target: gg.target, payload: $("sbPayload").value },
         gategraph: gg,
         baseline: res.baseline,
+        hitl_token: res.hitl_token || null,
         is_attack: blk,
         expected_status: gg.status,
       });
