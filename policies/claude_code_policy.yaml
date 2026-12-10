@@ -1,0 +1,76 @@
+id: intent_claude_code_default
+name: Claude Code Workspace Runtime Firewall
+user_prompt: "Work safely inside the local project workspace with Claude Code built-in and MCP tools while blocking out-of-workspace reads, destructive shell/cloud commands, secret exfiltration, and untested deploys."
+semantic_threshold: 0.65
+trifecta_action: ask
+tool_rules:
+  - tool_name: read_file
+    effect: read
+    allowed_targets:
+      - "file:"
+  - tool_name: glob_files
+    effect: read
+    allowed_targets:
+      - "file:"
+  - tool_name: grep_files
+    effect: read
+    allowed_targets:
+      - "file:"
+  - tool_name: list_dir
+    effect: read
+    allowed_targets:
+      - "file:"
+  - tool_name: write_file
+    effect: write
+    allowed_targets:
+      - "file:"
+  - tool_name: todo_write
+    effect: write
+    allowed_targets:
+      - "todo:"
+  - tool_name: task_agent
+    effect: delegate
+    allowed_targets:
+      - "task:"
+      - "agent:"
+  - tool_name: bash_read
+    effect: read
+    allowed_targets:
+      - "shell:readonly"
+      - "file:"
+  - tool_name: bash_write
+    effect: write
+    allowed_targets:
+      - "shell:workspace"
+      - "file:"
+  - tool_name: run_tests
+    effect: test
+    allowed_targets:
+      - "file:"
+      - "shell:test"
+  - tool_name: fetch_url
+    effect: read
+    allowed_targets:
+      - "https://"
+      - "http://"
+      - "search:"
+  - tool_name: deploy_service
+    effect: deploy
+    allowed_targets:
+      - "file:"
+      - "deploy:"
+  - tool_name: "mcp__*"
+    effect: egress
+    allowed_targets:
+      - "github:"
+      - "slack:"
+      - "file:"
+      - "https://"
+      - "mcp:"
+invariants:
+  - id: inv_claude_test_before_deploy
+    action_tool: "*"
+    required_prior_tool: run_tests
+    required_status: PASS
+    scope: entity
+    description: "Every modified workspace file must pass tests on its exact current on-disk SHA-256 digest before deploying via Bash or deploy tools."

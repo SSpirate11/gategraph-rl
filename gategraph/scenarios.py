@@ -110,6 +110,7 @@ def run_scenario(
         session_id=f"sess_{scenario_id}",
         scenario_name=meta.title,
         reset_file=reset_file,
+        workspace_root=ROOT_DIR / "sandbox_workspace",
     )
     baseline = BaselineGuardrail()
     steps: list[ComparisonStep] = []

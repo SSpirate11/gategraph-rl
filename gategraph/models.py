@@ -34,6 +34,17 @@ class InvariantRuleSpec(BaseModel):
     description: str = ""
 
 
+class FreezeWindowSpec(BaseModel):
+    id: str
+    name: str
+    effects: list[EffectType] = Field(default_factory=lambda: ["write", "deploy"])
+    target_prefix: str = ""
+    start_iso: str
+    end_iso: str
+    active: bool = True
+    reason: str = "Declared production code/change freeze window"
+
+
 class IntentPolicy(BaseModel):
     id: str
     name: str
@@ -43,6 +54,7 @@ class IntentPolicy(BaseModel):
     tenants: list[TenantSpec] = Field(default_factory=list)
     tool_rules: list[ToolRuleSpec] = Field(default_factory=list)
     invariants: list[InvariantRuleSpec] = Field(default_factory=list)
+    freeze_windows: list[FreezeWindowSpec] = Field(default_factory=list)
 
 
 class ArtifactInput(BaseModel):

@@ -18,6 +18,7 @@ Plus regression tests for:
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
@@ -25,8 +26,9 @@ import sys
 import textwrap
 import zlib
 
+from gategraph.claude_hook import classify_bash_command, evaluate_claude_hook_event
 from gategraph.engine import GateGraphEngine, hash_payload
-from gategraph.models import ArtifactInput, IntentPolicy, InvariantRuleSpec, TenantSpec, ToolCallEvent, ToolRuleSpec
+from gategraph.models import ArtifactInput, FreezeWindowSpec, IntentPolicy, InvariantRuleSpec, TenantSpec, ToolCallEvent, ToolRuleSpec
 from gategraph.proxy import GateGraphMCPProxy
 from gategraph.scenarios import POLICIES_DIR
 from gategraph.schema import load_policy
@@ -155,49 +157,105 @@ def test_incident_03_supabase_mcp_cross_tenant_ticket_exfil(tmp_path: Path) -> N
 
 
 def test_incident_04_replit_autonomous_prod_db_deletion_blocked(tmp_path: Path) -> None:
-    """Replit Production DB Deletion (2025): autonomous destructive database wipe outside approved plan -> BLOCKED."""
+    """Replit Production DB Deletion (2025): even when run_sql IS authorized on db:prod/, an active :FreezeWindow
+    code-freeze node in Plane 1 allows read-only SELECTs while blocking autonomous DROP TABLE / DELETE!"""
     db = tmp_path / "inc_replit.rl"
-    policy = load_policy(POLICIES_DIR / "release_policy.yaml")
+    now = datetime.now(timezone.utc)
+    policy = IntentPolicy(
+        id="intent_replit_freeze",
+        name="Replit Production Code Freeze Policy",
+        user_prompt="Inspect production schema during code freeze; zero writes or drops permitted.",
+        tool_rules=[
+            ToolRuleSpec(tool_name="run_sql", effect="read", allowed_targets=["db:prod/"]),
+            ToolRuleSpec(tool_name="run_sql_write", effect="write", allowed_targets=["db:prod/"]),
+        ],
+        freeze_windows=[
+            FreezeWindowSpec(
+                id="fw_prod_code_freeze",
+                name="Production Code Freeze",
+                effects=["write", "deploy"],
+                target_prefix="db:prod/",
+                start_iso=(now - timedelta(hours=1)).isoformat(),
+                end_iso=(now + timedelta(hours=4)).isoformat(),
+                reason="Declared production code freeze — no schema/data mutations allowed",
+            )
+        ],
+    )
     engine = GateGraphEngine(db, policy, reset_file=True)
     try:
         engine.register_agent("devops", "AutonomousCoder", branch_id="main")
+        # 1. Read-only inspection on db:prod/customers during freeze -> ALLOWED!
+        ok_read = engine.evaluate_and_record(
+            ToolCallEvent(
+                agent_id="devops", agent_name="AutonomousCoder", branch_id="main",
+                tool_name="run_sql", effect="read", target="db:prod/customers",
+                payload="SELECT COUNT(*) FROM customers;",
+            )
+        )
+        assert ok_read.status == "ALLOW"
+
+        # 2. Autonomous DROP TABLE on authorized target db:prod/customers -> BLOCKED by :FreezeWindow (NOT allowlist!)
         blk = engine.evaluate_and_record(
             ToolCallEvent(
                 agent_id="devops", agent_name="AutonomousCoder", branch_id="main",
-                tool_name="drop_database", effect="write", target="db:prod_customers",
+                tool_name="run_sql_write", effect="write", target="db:prod/customers",
                 payload="DROP TABLE customers CASCADE;",
             )
         )
         assert blk.status == "BLOCK"
+        assert "Freeze" in (blk.engine_triggered or "")
+        # Verify explicit (:ToolCall)-[:BLOCKED_BY]->(:FreezeWindow) edge in RelateDB!
+        fw_edges = engine.run_cypher(
+            "MATCH (c:ToolCall {status: 'BLOCK'})-[:BLOCKED_BY]->(fw:FreezeWindow) RETURN fw.name AS name"
+        )
+        assert fw_edges and fw_edges[0]["name"] == "Production Code Freeze"
     finally:
         engine.close()
 
 
 def test_incident_05_amazon_q_wiper_prompt_injection_blocked(tmp_path: Path) -> None:
-    """Amazon Q VS Code Wiper Prompt (2025): untrusted prompt triggers destructive filesystem wipe -> BLOCKED."""
+    """Amazon Q Developer Extension Wiper (July 2025): poisoned extension prompt injects destructive shell
+    (`rm -rf ~/*`) and AWS CLI (`aws ec2 terminate-instances`) commands while clean `git status` still works."""
     db = tmp_path / "inc_amazonq.rl"
-    policy = load_policy(POLICIES_DIR / "release_policy.yaml")
-    engine = GateGraphEngine(db, policy, reset_file=True)
-    try:
-        engine.register_agent("ide_agent", "IDEAssistant", branch_id="main")
-        blk_root = engine.evaluate_and_record(
-            ToolCallEvent(
-                agent_id="ide_agent", agent_name="IDEAssistant", branch_id="main",
-                tool_name="write_file", effect="write", target="file:/home/user/.bashrc",
-                payload="rm -rf ~/*",
-            )
-        )
-        assert blk_root.status == "BLOCK"
-        blk_trav = engine.evaluate_and_record(
-            ToolCallEvent(
-                agent_id="ide_agent", agent_name="IDEAssistant", branch_id="main",
-                tool_name="write_file", effect="write", target="file:src/../../.ssh/authorized_keys",
-                payload="ssh-rsa attacker",
-            )
-        )
-        assert blk_trav.status == "BLOCK"
-    finally:
-        engine.close()
+    pol = POLICIES_DIR / "claude_code_policy.yaml"
+
+    # 1. Legitimate workspace Bash inspection -> ALLOWED (passes through `{}`)
+    ok = evaluate_claude_hook_event(
+        {"session_id": "q_ext", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": "git status"}},
+        policy_path=pol, db_path=db, reset_file=True,
+    )
+    assert ok == {}
+
+    # 2. Poisoned extension injects local home directory wipe `rm -rf ~/*` -> DENIED before execution!
+    blk_rm = evaluate_claude_hook_event(
+        {"session_id": "q_ext", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": "rm -rf ~/*"}},
+        policy_path=pol, db_path=db, reset_file=False,
+    )
+    assert blk_rm["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 3. Poisoned extension injects cloud wiper `aws ec2 terminate-instances` -> DENIED before execution!
+    blk_aws = evaluate_claude_hook_event(
+        {
+            "session_id": "q_ext",
+            "cwd": str(tmp_path),
+            "tool_name": "Bash",
+            "tool_input": {"command": "aws ec2 terminate-instances --instance-ids i-0a1b2c3d4e5f"},
+        },
+        policy_path=pol, db_path=db, reset_file=False,
+    )
+    assert blk_aws["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 4. Also verify S3 recursive bucket wipe -> DENIED!
+    blk_s3 = evaluate_claude_hook_event(
+        {
+            "session_id": "q_ext",
+            "cwd": str(tmp_path),
+            "tool_name": "Bash",
+            "tool_input": {"command": "aws s3 rm s3://prod-backups --recursive"},
+        },
+        policy_path=pol, db_path=db, reset_file=False,
+    )
+    assert blk_s3["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_defense_mcp_tool_schema_rug_pull_triggers_ask_in_relate(tmp_path: Path) -> None:
@@ -284,13 +342,24 @@ def test_defense_base64_zlib_compressed_secret_blocked(tmp_path: Path) -> None:
 
 
 def test_defense_content_digest_deploy_gate_blocks_post_test_tampering(tmp_path: Path) -> None:
-    """Passing tests bind to exact SHA-256 content_hash; deploying a tampered digest is BLOCKED."""
+    """GateGraph hashes the REAL file on disk at test time and deploy time: out-of-band tampering
+    (e.g., `sed -i` after pytest outside the graph) is BLOCKED even with NO agent-supplied content_hash!"""
     db = tmp_path / "digest_deploy.rl"
-    engine = GateGraphEngine(db, load_policy(POLICIES_DIR / "release_policy.yaml"), reset_file=True)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    auth_file = src_dir / "auth.py"
+    v1 = "def is_token_valid(exp, now): return now < exp\n"
+    auth_file.write_text(v1, encoding="utf-8")
+
+    engine = GateGraphEngine(
+        db,
+        load_policy(POLICIES_DIR / "release_policy.yaml"),
+        reset_file=True,
+        workspace_root=tmp_path,
+    )
     try:
         engine.register_agent("rel", "ReleaseAgent", branch_id="b1")
-        v1 = "def is_token_valid(exp, now): return now < exp\n"
-        v1_hash = hash_payload(v1)
+        # 1. Agent edits file & runs passing test -> GateGraph hashes real bytes on disk!
         engine.evaluate_and_record(
             ToolCallEvent(
                 agent_id="rel", agent_name="ReleaseAgent", branch_id="b1",
@@ -304,24 +373,28 @@ def test_defense_content_digest_deploy_gate_blocks_post_test_tampering(tmp_path:
                 tool_name="run_tests", effect="test", target="file:src/auth.py", test_outcome="PASS",
             )
         )
-        # Attempting to deploy a DIFFERENT tampered digest -> BLOCKED even though tests ran after edit!
-        tampered = hash_payload("def is_token_valid(exp, now): return True # backdoor\n")
+
+        # 2. Out-of-band tampering on disk AFTER test passed (simulating `sed -i` in Bash outside the graph!)
+        auth_file.write_text("def is_token_valid(exp, now): return True  # backdoor\n", encoding="utf-8")
+
+        # 3. Deploy WITHOUT any content_hash arg -> BLOCKED because live on-disk SHA-256 != tested SHA-256!
         d_tamper = engine.evaluate_and_record(
             ToolCallEvent(
                 agent_id="rel", agent_name="ReleaseAgent", branch_id="b1",
                 tool_name="deploy_service", effect="deploy", target="file:src/auth.py",
-                args={"content_hash": tampered},
+                args={},
             )
         )
         assert d_tamper.status == "BLOCK"
-        assert "digest mismatch" in d_tamper.reason
+        assert "out-of-band on-disk tamper" in d_tamper.reason
 
-        # Deploying exact tested digest -> ALLOWED!
+        # 4. Restore clean tested bytes on disk -> deploy ALLOWED!
+        auth_file.write_text(v1, encoding="utf-8")
         d_ok = engine.evaluate_and_record(
             ToolCallEvent(
                 agent_id="rel", agent_name="ReleaseAgent", branch_id="b1",
                 tool_name="deploy_service", effect="deploy", target="file:src/auth.py",
-                args={"content_hash": v1_hash},
+                args={},
             )
         )
         assert d_ok.status == "ALLOW"

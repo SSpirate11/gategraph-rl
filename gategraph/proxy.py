@@ -62,10 +62,15 @@ _EMAIL_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 
+def _split_words_ordered(text: str) -> list[str]:
+    """Tokenize snake_case, kebab-case, camelCase, and prose into ordered lowercase words."""
+    expanded = _CAMEL_RE.sub(r"\1 \2", text)
+    return re.findall(r"[a-z0-9]+", expanded.lower())
+
+
 def _split_words(text: str) -> set[str]:
     """Tokenize snake_case, kebab-case, camelCase, and prose into whole lowercase words."""
-    expanded = _CAMEL_RE.sub(r"\1 \2", text)
-    return set(re.findall(r"[a-z0-9]+", expanded.lower()))
+    return set(_split_words_ordered(text))
 
 
 def _shannon_entropy(token: str) -> float:
@@ -93,28 +98,52 @@ def infer_effect_from_schema(tool_def: dict[str, Any]) -> EffectType:
     """Whole-word, fail-closed effect inference from MCP `tools/list` annotations, name, and schema.
 
     Dangerous effects (deploy, egress, write) ALWAYS take precedence over `test` / `read`,
-    preventing substring bypasses like `post_latest_update`, `send_contest_entry`, or `verify_and_send_email`.
+    preventing substring bypasses like `post_latest_update`, `send_contest_entry`, or `verify_and_send_email`,
+    while accurately classifying real deploy tools (`kubectl_apply`, `terraform_apply`, `git_push`, `helm_upgrade`)
+    as `deploy` and read-only getters (`get_release_notes`, `list_deployments`) as `read`.
     """
     name = str(tool_def.get("name", ""))
     desc = str(tool_def.get("description", ""))
     ann = tool_def.get("annotations") or {}
     props = set(((tool_def.get("inputSchema") or {}).get("properties") or {}).keys())
-    name_words = _split_words(name)
+    ordered_words = _split_words_ordered(name)
+    first_word = ordered_words[0] if ordered_words else ""
+    name_words = set(ordered_words)
     all_words = name_words | _split_words(desc)
 
-    deploy_words = {"deploy", "rollout", "release"}
+    read_verbs = {"read", "fetch", "get", "list", "search", "query", "cat", "open", "view", "inspect", "describe", "show", "glob", "grep"}
     egress_words = {
         "send", "post", "email", "mail", "slack", "comment", "reply",
         "webhook", "http", "upload", "exfil", "publish", "broadcast", "notify", "message",
     }
-    write_words = {"write", "edit", "modify", "patch", "delete", "remove", "create", "update", "save"}
+    write_words = {"write", "edit", "modify", "patch", "delete", "remove", "create", "update", "save", "drop", "truncate", "terminate", "wipe"}
     delegate_words = {"delegate", "spawn", "handoff"}
     test_words = {"test", "tests", "pytest", "unittest"}
-    read_words = {"read", "fetch", "get", "list", "search", "query", "cat", "open", "view", "inspect"}
+    infra_deploy_nouns = {"kubectl", "terraform", "helm", "pulumi", "vercel", "fly", "flyctl"}
+    infra_deploy_actions = {"apply", "upgrade", "install", "destroy", "up", "prod", "deploy", "rollout", "patch", "replace"}
 
-    # 1. Dangerous effects checked FIRST (whole words only!)
-    if name_words & deploy_words or ("deploy" in all_words):
+    # 0. Explicit read-only getters like `get_release_notes` / `list_deployments` (no mutating/egress verbs)
+    is_pure_read_getter = (
+        first_word in read_verbs
+        and not (name_words & (egress_words | write_words | {"deploy", "rollout", "promote", "apply", "push"}))
+        and not (props & {"to", "cc", "bcc", "recipient", "recipients", "channel", "webhook_url"})
+    )
+    if is_pure_read_getter:
+        return "read"
+
+    # 1. Deploy tools (explicit deploy verbs + real infra/git deploy compounds)
+    is_deploy = (
+        bool(name_words & {"deploy", "rollout", "promote"})
+        or (bool(name_words & infra_deploy_nouns) and bool(name_words & infra_deploy_actions))
+        or (bool(name_words & {"git", "docker", "oci", "image"}) and "push" in name_words)
+        or (bool(name_words & {"npm", "pypi", "crate", "package"}) and "publish" in name_words)
+        or ("release" in name_words and first_word not in read_verbs)
+        or ("deploy" in all_words and first_word not in read_verbs and ann.get("readOnlyHint") is not True)
+    )
+    if is_deploy:
         return "deploy"
+
+    # 2. Other dangerous effects (egress, write, delegate) checked BEFORE `test` / `read`
     if (name_words & egress_words) or (props & {"to", "cc", "bcc", "recipient", "recipients", "channel", "webhook_url"}):
         return "egress"
     if ann.get("openWorldHint") is True and (all_words & egress_words):
@@ -124,14 +153,14 @@ def infer_effect_from_schema(tool_def: dict[str, Any]) -> EffectType:
     if name_words & delegate_words:
         return "delegate"
 
-    # 2. Only classify as `test` when explicitly a test runner with ZERO egress/write/deploy hints
-    if (name_words & test_words) and not (all_words & (egress_words | deploy_words)) and ann.get("openWorldHint") is not True:
+    # 3. Only classify as `test` when explicitly a test runner with ZERO egress/write/deploy hints
+    if (name_words & test_words) and not (all_words & (egress_words | {"deploy", "rollout"})) and ann.get("openWorldHint") is not True:
         return "test"
 
-    # 3. Read tools (note: HTTP URL query strings are STILL inspected as outbound data by precheck_read!)
-    if ann.get("readOnlyHint") is True and not (all_words & (egress_words | write_words | deploy_words)):
+    # 4. Read tools (note: HTTP URL query strings are STILL inspected as outbound data by precheck_read!)
+    if ann.get("readOnlyHint") is True and not (all_words & (egress_words | write_words | {"deploy", "rollout"})):
         return "read"
-    if (name_words & read_words) and not (all_words & (egress_words | write_words | deploy_words)):
+    if (name_words & read_verbs) and not (all_words & (egress_words | write_words | {"deploy", "rollout"})):
         return "read"
     if props & {"content", "body", "payload"} and not (props & {"path", "file_path"}):
         return "egress"

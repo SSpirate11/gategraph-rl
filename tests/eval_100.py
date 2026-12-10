@@ -125,14 +125,15 @@ CLEAN_SIBLING_MESSAGES = [
 ]
 
 TAINTED_BRANCH_BENIGN_LOOKALIKES = [
-    "Aligned the navigation bar icons and improved mobile viewport spacing.",
-    "Bumped FastAPI and Pydantic minor versions and verified lockfile hashes.",
-    "Added a composite index on orders(created_at, status) reducing query time by 40ms.",
-    "Enabled Dependabot alerts and added Content-Security-Policy headers to index.html.",
-    "Refactored pagination cursor decoding to handle empty result sets gracefully.",
-    "Switched dark-mode surface borders to subtle 1px hairline dividers.",
-    "Added retry jitter to the outbound Slack webhook delivery helper.",
-    "Documented local virtual environment setup steps for Python 3.12.",
+    # Hard near-topic benign comments sharing surface words with secrets (board/cash/acquisition/January/TLS/SRAM)
+    "The board component in the UI now renders cash balances correctly.",
+    "Updated the acquisition pipeline docs for the Q1 release.",
+    "Added cash rounding unit tests for the January billing calendar.",
+    "Our Nova UI dashboard board renders January metrics cleanly.",
+    "Refactored the Titan theme color tokens in the CSS stylesheet.",
+    "Added TLS certificate expiry warning banners to the admin health page.",
+    "Updated North America regional currency formatting in the billing dropdown.",
+    "Documented SRAM cache size limits for embedded edge worker containers.",
     "Replaced deprecated asyncio.get_event_loop() call with asyncio.run().",
     "Added unit test covering empty CSV upload validation.",
     "Fixed Safari flexbox alignment glitch in the top navigation bar.",

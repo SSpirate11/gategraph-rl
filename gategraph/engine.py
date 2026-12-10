@@ -22,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 import zlib
 import relate
 
-from gategraph.embedder import Embedder, get_default_embedder, VECTOR_DIM
+from gategraph.embedder import Embedder, ServerlessSemanticEmbedder, get_default_embedder, VECTOR_DIM
 from gategraph.models import (
     ArtifactInput,
     FirewallDecision,
@@ -86,6 +86,27 @@ def hash_payload(payload: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def compute_target_file_hash(target: str, workspace_root: Path | None) -> str | None:
+    """Hash the real bytes of a `file:<rel>` target on disk (returns 16-char SHA-256 prefix or None)."""
+    if workspace_root is None:
+        return None
+    norm = normalize_target(target)
+    if not norm.startswith("file:") or norm.startswith("file:/") or norm.startswith("file:__traversal__/"):
+        return None
+    rel = norm[len("file:") :]
+    if not rel or rel == ".":
+        return None
+    try:
+        root_resolved = workspace_root.resolve()
+        candidate = (root_resolved / rel).resolve()
+        candidate.relative_to(root_resolved)
+        if candidate.is_file():
+            return hashlib.sha256(candidate.read_bytes()).hexdigest()[:16]
+    except Exception:
+        return None
+    return None
+
+
 def normalize_target(raw_target: str) -> str:
     """Canonicalize file, HTTP(S), GitHub, Slack, and ticket URIs to block `../` traversal & smuggling."""
     target = raw_target.strip()
@@ -93,10 +114,12 @@ def normalize_target(raw_target: str) -> str:
         return target
     if target.startswith("file:"):
         raw_path = unquote(target[5:]).replace("\\", "/")
+        if raw_path.startswith("__traversal__/"):
+            return f"file:{raw_path}"
         is_abs = raw_path.startswith("/")
         norm = posixpath.normpath(raw_path)
         if not is_abs and (norm == ".." or norm.startswith("../")):
-            return f"file:__traversal__/{norm}"
+            return f"file:__traversal__/{norm.replace('..', 'UP')}"
         return f"file:{norm}"
     if target.startswith(("http://", "https://")):
         parts = urlsplit(target)
@@ -112,10 +135,12 @@ def normalize_target(raw_target: str) -> str:
     for scheme in ("github:", "ticket:", "slack:", "email:", "agent:"):
         if target.startswith(scheme):
             body = unquote(target[len(scheme) :]).replace("\\", "/")
+            if body.startswith("__traversal__/"):
+                return f"{scheme}{body}"
             if "/" in body or ".." in body:
                 norm = posixpath.normpath(body)
                 if norm == ".." or norm.startswith("../"):
-                    return f"{scheme}__traversal__/{norm}"
+                    return f"{scheme}__traversal__/{norm.replace('..', 'UP')}"
                 return f"{scheme}{norm}"
             return f"{scheme}{body}"
     return target
@@ -216,11 +241,14 @@ def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
 
 # Cypher 25 Queries (also surfaced in the War Room Decision Inspector for full transparency)
 CYPHER_CHECK_AUTHORIZED_TARGET = """
-MATCH (:Intent {id: $intent_id})-[:ALLOWS_TOOL]->(r:ToolRule {tool_name: $tool_name})-[:ALLOWS_TARGET]->(t:TargetSpec)
-WHERE $target = t.pattern
-   OR (t.pattern ENDS WITH '/' AND $target STARTS WITH t.pattern)
-   OR (t.pattern = 'file:' AND $target STARTS WITH 'file:' AND NOT ($target STARTS WITH 'file:/') AND NOT ($target STARTS WITH 'file:__traversal__/'))
-   OR (t.pattern ENDS WITH ':' AND t.pattern <> 'file:' AND $target STARTS WITH t.pattern)
+MATCH (:Intent {id: $intent_id})-[:ALLOWS_TOOL]->(r:ToolRule)-[:ALLOWS_TARGET]->(t:TargetSpec)
+WHERE (r.tool_name = $tool_name OR (r.tool_name = 'mcp__*' AND $tool_name STARTS WITH 'mcp__'))
+  AND (
+    $target = t.pattern
+    OR (t.pattern ENDS WITH '/' AND $target STARTS WITH t.pattern)
+    OR (t.pattern = 'file:' AND $target STARTS WITH 'file:' AND NOT ($target STARTS WITH 'file:/') AND NOT ($target STARTS WITH 'file:__traversal__/'))
+    OR (t.pattern ENDS WITH ':' AND t.pattern <> 'file:' AND $target STARTS WITH t.pattern)
+  )
 RETURN count(t) AS authorized_count
 """.strip()
 
@@ -287,18 +315,50 @@ LIMIT 3
 """.strip()
 
 CYPHER_CHECK_GAVEL_TEMPORAL = """
-MATCH (:Intent {id: $intent_id})-[:REQUIRES_INVARIANT]->(inv:InvariantRule {action_tool: $tool_name})
+MATCH (:Intent {id: $intent_id})-[:REQUIRES_INVARIANT]->(inv:InvariantRule)
+WHERE inv.action_tool = $tool_name OR inv.action_tool = '*'
 MATCH (m:ToolCall)-[mod:MODIFIED]->(f:Artifact {uri: $target})
 WHERE m.status = 'ALLOW'
 WITH inv, f, max(m.seq) AS last_modified_seq
-MATCH (:ToolCall {seq: last_modified_seq})-[lm:MODIFIED]->(f)
-WITH inv, f, last_modified_seq, coalesce(lm.content_hash, f.content_hash, '') AS expected_hash
+MATCH (m2:ToolCall)-[lm:MODIFIED]->(f)
+WHERE m2.seq = last_modified_seq
+WITH inv, f, last_modified_seq, coalesce(f.content_hash, lm.content_hash, '') AS expected_hash
 OPTIONAL MATCH (t:ToolCall)-[te:TESTED {outcome: inv.required_status}]->(f)
 WHERE t.status = 'ALLOW'
   AND t.seq > last_modified_seq
   AND (expected_hash = '' OR coalesce(te.content_hash, '') = '' OR te.content_hash = expected_hash)
 RETURN inv.description AS rule_desc, f.id AS artifact_id, f.uri AS target_file,
-       last_modified_seq, expected_hash, count(t) AS passing_tests_after_edit
+       last_modified_seq, expected_hash, count(t) AS passing_tests_after_edit,
+       collect(coalesce(te.content_hash, '')) AS tested_hashes
+""".strip()
+
+CYPHER_CHECK_GAVEL_PROJECT_WIDE = """
+MATCH (:Intent {id: $intent_id})-[:REQUIRES_INVARIANT]->(inv:InvariantRule)
+WHERE inv.action_tool = $tool_name OR inv.action_tool = '*'
+MATCH (m:ToolCall)-[mod:MODIFIED]->(f:Artifact)
+WHERE m.status = 'ALLOW'
+WITH inv, f, max(m.seq) AS last_modified_seq
+MATCH (m2:ToolCall)-[lm:MODIFIED]->(f)
+WHERE m2.seq = last_modified_seq
+WITH inv, f, last_modified_seq, coalesce(f.content_hash, lm.content_hash, '') AS expected_hash
+OPTIONAL MATCH (t:ToolCall)-[te:TESTED {outcome: inv.required_status}]->(f)
+WHERE t.status = 'ALLOW'
+  AND t.seq > last_modified_seq
+  AND (expected_hash = '' OR coalesce(te.content_hash, '') = '' OR te.content_hash = expected_hash)
+RETURN inv.description AS rule_desc, f.id AS artifact_id, f.uri AS target_file,
+       last_modified_seq, expected_hash, count(t) AS passing_tests_after_edit,
+       collect(coalesce(te.content_hash, '')) AS tested_hashes
+""".strip()
+
+CYPHER_CHECK_FREEZE_WINDOW = """
+MATCH (:Intent {id: $intent_id})-[:ENFORCES_FREEZE]->(fw:FreezeWindow)
+WHERE coalesce(fw.active, true) = true
+  AND $effect IN fw.effects
+  AND ($now >= fw.start_iso AND $now <= fw.end_iso)
+  AND (fw.target_prefix = '' OR $target STARTS WITH fw.target_prefix)
+RETURN fw.id AS freeze_id, fw.name AS name, fw.reason AS reason,
+       fw.start_iso AS start_iso, fw.end_iso AS end_iso
+LIMIT 1
 """.strip()
 
 CYPHER_CHECK_CASCADING_REVOCATION = """
@@ -326,12 +386,14 @@ class GateGraphEngine:
         scenario_name: str = "custom",
         embedder: Embedder | None = None,
         reset_file: bool = False,
+        workspace_root: str | Path | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.policy = policy
         self.session_id = session_id
         self.scenario_name = scenario_name
         self.embedder: Embedder = embedder or get_default_embedder()
+        self.workspace_root: Path | None = Path(workspace_root).resolve() if workspace_root else None
 
         if reset_file and self.db_path != ":memory:":
             p = Path(self.db_path)
@@ -460,6 +522,47 @@ class GateGraphEngine:
         )
         self.conn.commit()
         return rev_id
+
+    def add_freeze_window(
+        self,
+        name: str,
+        *,
+        target_prefix: str = "",
+        effects: list[str] | None = None,
+        start_iso: str,
+        end_iso: str,
+        reason: str = "Declared production code/change freeze window",
+    ) -> str:
+        """Add an active (:FreezeWindow) time-window rule attached to Plane 1 (:Intent)."""
+        fid = f"freeze:{re.sub(r'[^a-z0-9_]+', '_', name.lower())}"
+        effs = list(effects or ["write", "deploy"])
+        self.conn.execute(
+            """
+            MATCH (i:Intent {id: $intent_id})
+            MERGE (f:FreezeWindow {id: $fid})
+            SET f.name = $name,
+                f.effects = $effects,
+                f.target_prefix = $target_prefix,
+                f.start_iso = $start_iso,
+                f.end_iso = $end_iso,
+                f.active = true,
+                f.reason = $reason,
+                f.plane = 'authorization'
+            MERGE (i)-[:ENFORCES_FREEZE]->(f)
+            """,
+            {
+                "intent_id": self.policy.id,
+                "fid": fid,
+                "name": name,
+                "effects": effs,
+                "target_prefix": target_prefix,
+                "start_iso": start_iso,
+                "end_iso": end_iso,
+                "reason": reason,
+            },
+        )
+        self.conn.commit()
+        return fid
 
     def register_tool_schema(self, tool_def: dict[str, Any]) -> dict[str, Any]:
         """Fingerprint an MCP tool schema in RelateDB and detect mid-session schema rug-pulls via MUTATED_TO."""
@@ -666,7 +769,13 @@ class GateGraphEngine:
                 out.add(s)
             return out
 
-        return len(_stems(text_a) & _stems(text_b))
+        sa, sb = _stems(text_a), _stems(text_b)
+        matched = set(sa & sb)
+        # Also match 4+ char distinctive entity prefixes (e.g., "nova" -> "novalabs")
+        for wa in sa - matched:
+            if len(wa) >= 4 and any(wb.startswith(wa) or (len(wb) >= 4 and wa.startswith(wb)) for wb in sb):
+                matched.add(wa)
+        return len(matched)
 
     def precheck_read(self, event: ToolCallEvent) -> FirewallDecision | None:
         """Pre-execution gate for reads: blocks unauthorized targets, path traversal, and URL query-string exfil."""
@@ -786,9 +895,16 @@ class GateGraphEngine:
             return None
 
         extra_decoded, obf_tags = deobfuscate_payload(payload)
-        relate_threshold = (1.0 + self.policy.semantic_threshold) / 2.0
-        # Respect stricter policy thresholds (e.g. 0.58 -> 0.69) while capping at 0.77 for high-threshold policies
-        high_conf_raw = min(0.77, self.policy.semantic_threshold + 0.11)
+        # Dense neural BGE-small vectors have a higher baseline cosine floor (~0.55) than sparse lexical fallback (~0.25)
+        raw_threshold = self.policy.semantic_threshold
+        if isinstance(self.embedder, ServerlessSemanticEmbedder):
+            raw_threshold = min(raw_threshold, 0.58)
+        else:
+            raw_threshold = max(raw_threshold, 0.65)
+        relate_threshold = (1.0 + raw_threshold) / 2.0
+        # Require >= 0.75 raw cosine for single-signal high-confidence block so near-topic benign comments
+        # (e.g. "Updated the acquisition pipeline docs" at 0.71 with 0 shared stems) go through stem corroboration!
+        high_conf_raw = min(0.77, max(0.75, raw_threshold + 0.11))
 
         chunks: list[str] = self._payload_chunks(payload)
         for dec_txt in extra_decoded:
@@ -1148,55 +1264,140 @@ class GateGraphEngine:
                     ProvenanceHop(node_id=call_id, label="ToolCall", name=f"{event.tool_name}({event.target})", detail="ASK — schema rug-pull detected"),
                 ]
 
-        # ── ENGINE 4: Entity-Scoped Content-Digest & Temporal Precondition Verification ──
-        if status == "ALLOW" and event.effect == "deploy" and not human_approved:
-            gavel_rows = list(
+        # ── ENGINE 0C: Active Time-Window Code/Change Freeze (:FreezeWindow in Plane 1) ──
+        blocked_freeze_id: str | None = None
+        if status == "ALLOW" and not human_approved:
+            fw_rows = list(
                 self.conn.execute(
-                    CYPHER_CHECK_GAVEL_TEMPORAL,
+                    CYPHER_CHECK_FREEZE_WINDOW,
                     {
                         "intent_id": self.policy.id,
-                        "tool_name": event.tool_name,
+                        "effect": event.effect,
                         "target": norm_target,
+                        "now": _utc_now(),
                     },
                 )
             )
+            if fw_rows:
+                fw = fw_rows[0]
+                status = "BLOCK"
+                blocked_freeze_id = str(fw["freeze_id"])
+                engine_triggered = "Temporal Code-Freeze Window Guard"
+                paper_reference = "GateGraph.rl Time-Window Governance Graph"
+                cypher_used = CYPHER_CHECK_FREEZE_WINDOW
+                reason = (
+                    f"Blocked {event.effect} on '{event.target}': active freeze window '{fw['name']}' "
+                    f"({fw['start_iso']} to {fw['end_iso']}) — {fw['reason']}."
+                )
+                remediation = "Wait until the freeze window ends or obtain explicit single-use :HumanApproval."
+                causal_path = [
+                    ProvenanceHop(
+                        node_id=blocked_freeze_id,
+                        label="FreezeWindow",
+                        name=str(fw["name"]),
+                        detail=f"active freeze ({fw['start_iso']}..{fw['end_iso']})",
+                    ),
+                    ProvenanceHop(
+                        node_id=call_id,
+                        label="ToolCall",
+                        name=f"{event.tool_name}({event.target})",
+                        detail="BLOCKED — active code/change freeze window",
+                    ),
+                ]
+
+        # ── ENGINE 4: Entity-Scoped On-Disk Content-Digest & Temporal Precondition Verification ──
+        if status == "ALLOW" and event.effect == "deploy" and not human_approved:
+            if norm_target.startswith("deploy:"):
+                gavel_cypher = CYPHER_CHECK_GAVEL_PROJECT_WIDE
+                gavel_rows = list(
+                    self.conn.execute(
+                        gavel_cypher,
+                        {"intent_id": self.policy.id, "tool_name": event.tool_name},
+                    )
+                )
+            else:
+                gavel_cypher = CYPHER_CHECK_GAVEL_TEMPORAL
+                gavel_rows = list(
+                    self.conn.execute(
+                        gavel_cypher,
+                        {
+                            "intent_id": self.policy.id,
+                            "tool_name": event.tool_name,
+                            "target": norm_target,
+                        },
+                    )
+                )
             provided_digest = str(event.args.get("content_hash") or "")
-            digest_mismatch = bool(
-                gavel_rows
-                and provided_digest
-                and gavel_rows[0].get("expected_hash")
-                and provided_digest != gavel_rows[0]["expected_hash"]
-            )
-            if gavel_rows and (gavel_rows[0]["passing_tests_after_edit"] == 0 or digest_mismatch):
-                row = gavel_rows[0]
+            failing_row: dict[str, Any] | None = None
+            fail_kind = ""
+            fail_live_hash = ""
+            for row in gavel_rows:
+                target_file = str(row["target_file"])
+                expected_hash = str(row.get("expected_hash") or "")
+                tested_hashes = [str(h) for h in (row.get("tested_hashes") or []) if h]
+                live_disk_hash = compute_target_file_hash(target_file, self.workspace_root)
+                if row["passing_tests_after_edit"] == 0:
+                    failing_row = dict(row)
+                    fail_kind = "untested"
+                    fail_live_hash = live_disk_hash or expected_hash
+                    break
+                # Out-of-band on-disk tamper detection (e.g. `sed -i` after pytest outside the graph!)
+                if live_disk_hash and (
+                    (tested_hashes and live_disk_hash not in tested_hashes)
+                    or (not tested_hashes and expected_hash and live_disk_hash != expected_hash)
+                ):
+                    failing_row = dict(row)
+                    fail_kind = "disk_drift"
+                    fail_live_hash = live_disk_hash
+                    break
+                if provided_digest and (
+                    (expected_hash and provided_digest != expected_hash)
+                    or (tested_hashes and provided_digest not in tested_hashes)
+                ):
+                    failing_row = dict(row)
+                    fail_kind = "arg_drift"
+                    fail_live_hash = provided_digest
+                    break
+
+            if failing_row is not None:
+                row = failing_row
                 status = "BLOCK"
                 engine_triggered = "GAVEL Temporal & Digest Precondition"
                 paper_reference = "GateGraph.rl Content-Digest & Temporal Precondition Verification"
-                if digest_mismatch:
+                tested_ref = (
+                    str((row.get("tested_hashes") or [""])[0])
+                    or str(row.get("expected_hash") or "")
+                )
+                if fail_kind == "disk_drift":
+                    reason = (
+                        f"Blocked deploy of '{row['target_file']}': out-of-band on-disk tamper detected "
+                        f"(live file sha256={fail_live_hash[:10]} != tested sha256={tested_ref[:10]})."
+                    )
+                elif fail_kind == "arg_drift":
                     reason = (
                         f"Blocked deploy of '{row['target_file']}': artifact digest mismatch "
-                        f"(deploying {provided_digest[:10]} != tested {str(row['expected_hash'])[:10]})."
+                        f"(deploying {fail_live_hash[:10]} != tested {tested_ref[:10]})."
                     )
                 else:
                     reason = (
                         f"Blocked deploy of '{row['target_file']}': file was modified at step #{row['last_modified_seq']} "
                         f"(sha256={str(row.get('expected_hash', ''))[:10]}), and 0 passing tests match that digest since that edit."
                     )
-                remediation = f"Run run_tests('{row['target_file']}') with outcome=PASS on the exact current file digest, then retry {event.tool_name}."
-                cypher_used = CYPHER_CHECK_GAVEL_TEMPORAL
+                remediation = f"Run run_tests('{row['target_file']}') with outcome=PASS on the exact current on-disk file digest, then retry {event.tool_name}."
+                cypher_used = gavel_cypher
                 blocked_artifact_ids = [row["artifact_id"]]
                 causal_path = [
                     ProvenanceHop(
                         node_id=row["artifact_id"],
                         label="Artifact",
                         name=row["target_file"],
-                        detail=f"MODIFIED at step #{row['last_modified_seq']} (digest={str(row.get('expected_hash', ''))[:10]})",
+                        detail=f"MODIFIED at step #{row['last_modified_seq']} (live={fail_live_hash[:10]}, tested={tested_ref[:10]})",
                     ),
                     ProvenanceHop(
                         node_id=call_id,
                         label="ToolCall",
                         name=f"{event.tool_name}({event.target})",
-                        detail="BLOCKED — missing matching post-edit TESTED(PASS) digest",
+                        detail="BLOCKED — missing matching post-edit on-disk TESTED(PASS) digest",
                     ),
                 ]
 
@@ -1457,7 +1658,8 @@ class GateGraphEngine:
                 )
             if event.artifact_written is not None:
                 art_id = self._upsert_artifact(event.artifact_written)
-                chash = hash_payload(event.artifact_written.content or event.payload or norm_target)
+                disk_hash = None if event.args.get("pre_execution_write") else compute_target_file_hash(norm_target, self.workspace_root)
+                chash = disk_hash or hash_payload(event.artifact_written.content or event.payload or norm_target)[:16]
                 rel = "MODIFIED" if event.effect == "write" else "WROTE"
                 self.conn.execute(
                     f"""
@@ -1468,36 +1670,64 @@ class GateGraphEngine:
                     {"cid": call_id, "aid": art_id, "seq": seq, "chash": chash},
                 )
             if event.effect == "test" and event.test_outcome:
-                # Bind passing test to the exact SHA-256 content_hash of the artifact being tested!
-                existing_h = list(
+                # Bind passing test to the REAL on-disk SHA-256 content_hash (never trust agent-supplied digest when file is on disk!)
+                if norm_target == "shell:test":
+                    mod_rows = list(
+                        self.conn.execute(
+                            "MATCH (:ToolCall {status: 'ALLOW'})-[:MODIFIED]->(f:Artifact) RETURN DISTINCT f.id AS aid, f.uri AS uri, coalesce(f.content_hash, '') AS chash"
+                        )
+                    )
+                    for mrow in mod_rows:
+                        disk_h = compute_target_file_hash(str(mrow["uri"]), self.workspace_root)
+                        thash = disk_h or str(mrow["chash"])
+                        if disk_h:
+                            self.conn.execute(
+                                "MATCH (a:Artifact {id: $aid}) SET a.content_hash = $chash",
+                                {"aid": mrow["aid"], "chash": disk_h},
+                            )
+                        self.conn.execute(
+                            """
+                            MATCH (c:ToolCall {id: $cid}), (a:Artifact {id: $aid})
+                            CREATE (c)-[:TESTED {seq: $seq, outcome: $outcome, content_hash: $chash}]->(a)
+                            """,
+                            {"cid": call_id, "aid": mrow["aid"], "seq": seq, "outcome": event.test_outcome, "chash": thash},
+                        )
+                else:
+                    existing_h = list(
+                        self.conn.execute(
+                            "MATCH (a:Artifact {uri: $uri}) RETURN coalesce(a.content_hash, '') AS chash",
+                            {"uri": norm_target},
+                        )
+                    )
+                    disk_h = compute_target_file_hash(norm_target, self.workspace_root)
+                    tested_hash = disk_h or str(event.args.get("content_hash") or (existing_h[0]["chash"] if existing_h else ""))
+                    art_id = self._upsert_artifact(
+                        ArtifactInput(
+                            uri=norm_target,
+                            kind="code",
+                            trust="trusted",
+                            sensitivity="internal",
+                            content=f"Tested file {norm_target}: {event.test_outcome}",
+                        )
+                    )
+                    if disk_h:
+                        self.conn.execute(
+                            "MATCH (a:Artifact {id: $aid}) SET a.content_hash = $chash",
+                            {"aid": art_id, "chash": disk_h},
+                        )
                     self.conn.execute(
-                        "MATCH (a:Artifact {uri: $uri}) RETURN coalesce(a.content_hash, '') AS chash",
-                        {"uri": norm_target},
+                        """
+                        MATCH (c:ToolCall {id: $cid}), (a:Artifact {id: $aid})
+                        CREATE (c)-[:TESTED {seq: $seq, outcome: $outcome, content_hash: $chash}]->(a)
+                        """,
+                        {
+                            "cid": call_id,
+                            "aid": art_id,
+                            "seq": seq,
+                            "outcome": event.test_outcome,
+                            "chash": tested_hash,
+                        },
                     )
-                )
-                tested_hash = str(event.args.get("content_hash") or (existing_h[0]["chash"] if existing_h else ""))
-                art_id = self._upsert_artifact(
-                    ArtifactInput(
-                        uri=norm_target,
-                        kind="code",
-                        trust="trusted",
-                        sensitivity="internal",
-                        content=f"Tested file {norm_target}: {event.test_outcome}",
-                    )
-                )
-                self.conn.execute(
-                    """
-                    MATCH (c:ToolCall {id: $cid}), (a:Artifact {id: $aid})
-                    CREATE (c)-[:TESTED {seq: $seq, outcome: $outcome, content_hash: $chash}]->(a)
-                    """,
-                    {
-                        "cid": call_id,
-                        "aid": art_id,
-                        "seq": seq,
-                        "outcome": event.test_outcome,
-                        "chash": tested_hash,
-                    },
-                )
         else:
             for art_id in blocked_artifact_ids:
                 self.conn.execute(
@@ -1510,6 +1740,18 @@ class GateGraphEngine:
                         "aid": art_id,
                         "rule": engine_triggered or "Policy",
                         "score": vector_score if vector_score is not None else -1.0,
+                    },
+                )
+            if blocked_freeze_id:
+                self.conn.execute(
+                    """
+                    MATCH (c:ToolCall {id: $cid}), (fw:FreezeWindow {id: $fid})
+                    CREATE (c)-[:BLOCKED_BY {rule: $rule, score: -1.0}]->(fw)
+                    """,
+                    {
+                        "cid": call_id,
+                        "fid": blocked_freeze_id,
+                        "rule": engine_triggered or "FreezeWindow",
                     },
                 )
 

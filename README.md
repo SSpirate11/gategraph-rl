@@ -12,7 +12,7 @@
 * **Entity-Scoped Content-Digest & Temporal Deploy Gate (`MODIFIED` vs. post-edit `TESTED`):** Tracks real per-file `pytest` runs and exact SHA-256 `content_hash` digests inside RelateDB so editing `src/auth.py` (or tampering after tests pass) blocks `deploy_service('src/auth.py')` until tests pass on that exact digest.
 * **MCP Schema Rug-Pull Detection & Cascading Revocation:** Fingerprints `tools/list` schemas as `:ToolSchema` nodes (`MUTATED_TO` edges trigger `ASK` `-32006`) and cascades `:Revocation -[:REVOKES]->` down `DELEGATED_TO*0..6` without touching clean sibling branches.
 * **Unified Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX) Locally & Live on Vercel:** Identical 384-dim neural embeddings + native Relate `CREATE VECTOR INDEX` & ACID transactions (`conn.commit()`) in one `.rl` file — zero external servers, zero Docker, zero API keys (~205 MB bundle).
-* **5 Committed Persistent `.rl` Stores** in `sessions/` + **49/49 passing tests** (including [`tests/test_bypasses.py`](tests/test_bypasses.py) and 5 real public incident replays in [`tests/test_public_incidents.py`](tests/test_public_incidents.py)) + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 13.2 ms`)**.
+* **5 Committed Persistent `.rl` Stores** in `sessions/` + **51/51 passing tests** (including [`tests/test_bypasses.py`](tests/test_bypasses.py) and 5 real public incident replays in [`tests/test_public_incidents.py`](tests/test_public_incidents.py)) + reproducible **self-authored 100-case evaluation (`n=8` secrets + near-topic benign controls: `50/50` Recall, `1/50` (2.0%) FPR, `p50 = 15.2 ms`)**.
 
 ---
 
@@ -94,7 +94,7 @@ Spawns `GateGraphMCPProxy` wrapping `demo_mcp_server.py` and drives 3 independen
 ```
 
 ### 4. Drop Into Claude Code (`PreToolUse` Hook), Claude Desktop, or Cursor
-**Claude Code `PreToolUse` Hook** (`.claude/settings.json` — maps `ALLOW`/`ASK`/`BLOCK` directly to Claude Code's `allow`/`ask`/`deny` protocol):
+**Claude Code `PreToolUse` Hook** (`.claude/settings.json` — ships with [`policies/claude_code_policy.yaml`](policies/claude_code_policy.yaml) covering `Read`, `Grep`, `Glob`, `Edit`, `Write`, `TodoWrite`, `Bash`, `WebFetch`, and `mcp__*`; converts absolute paths relative to `cwd`, inspects `Bash` commands for deploys/wipers/exfil, and **returns `{}` on `ALLOW`** so Claude Code's own native permission prompts are never bypassed, emitting `deny` or `ask` only when GateGraph intervenes):
 ```json
 {
   "hooks": {
@@ -104,7 +104,7 @@ Spawns `GateGraphMCPProxy` wrapping `demo_mcp_server.py` and drives 3 independen
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/gategraph-rl/.venv/bin/python -m gategraph.cli hook --policy /path/to/gategraph-rl/policies/mna_multiagent_policy.yaml --db /path/to/gategraph-rl/sessions/claude_live.rl"
+            "command": "/path/to/gategraph-rl/.venv/bin/python -m gategraph.cli hook --policy /path/to/gategraph-rl/policies/claude_code_policy.yaml --db /path/to/gategraph-rl/sessions/claude_live.rl"
           }
         ]
       }
@@ -139,7 +139,7 @@ Drop into **Claude Desktop** (`claude_desktop_config.json`) or **Cursor** (`.cur
 }
 ```
 
-### 5. Run Full Test Suite (40 Tests Including Public Red-Team Suite) & 100-Case Benchmark
+### 5. Run Full Test Suite (51 Tests Including Public Red-Team & Incident Replays) & 100-Case Benchmark
 ```bash
 .venv/bin/pytest -v
 PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
@@ -156,12 +156,14 @@ Every real bypass discovered during external red-teaming is committed as an auto
 | Path & URI traversal (`file:docs/../.env`, `github:pr/108/../999`) | `ALLOW` | **`BLOCK`** (`normalize_target` resolves `..` across `file:`, `http(s):`, `github:`, `ticket:`) |
 | Prefix collision (`github:pr/1080` matching `github:pr/108`) | `ALLOW` (auth bypassed) | **`BLOCK`** (segment-aware Cypher target matching) |
 | Multi-recipient & CC/BCC smuggling (`to:["ok@corp","evil@x.io"]`, `cc`) | `ALLOW` (only 1st checked) | **`BLOCK`** (all `to`/`cc`/`bcc` recipients extracted & authorized) |
-| Substring tool names (`post_latest_update`, `verify_and_send_email`) | `ALLOW` (classified `test`) | **`BLOCK`** (whole-word tokenizer; dangerous effects checked first) |
+| Substring tool names (`post_latest_update`, `verify_and_send_email`) & deploy tools (`kubectl_apply`, `terraform_apply`, `git_push`) | Misclassified | **`BLOCK` / `deploy`** (whole-word tokenizer; real infra/git deploy tools route through GAVEL; `get_release_notes` stays `read`) |
 | Approval token replay & payload swap | `ALLOW` (reused 8×) | **`403` / `BLOCK`** (single-use `jti` + SHA-256 `payload_hash` + `expires_at`) |
 | URL query-string exfil (EchoLeak `CVE-2025-32711`, `?d=NovaLabs420M`) | `ALLOW` | **`BLOCK`** (host allowlist + URL query/fragment outbound taint check) |
 | Oblique paraphrase, Base64, `base64(zlib)`, Hex, spaced letters | `ALLOW` | **`BLOCK`** (scaled `high_conf_raw` + Base64/zlib/Hex/spaced de-obfuscation + live Engine 2) |
 | Mid-session MCP tool schema rug-pull (`tools/list` description swap) | Unchecked | **`ASK` (`-32006`)** (`:ToolSchema -[:MUTATED_TO]-> :ToolSchema` graph diff) |
-| Post-test file digest drift (`src/auth.py` tampered after `pytest`) | Unchecked | **`BLOCK`** (SHA-256 `content_hash` bound on `MODIFIED` and `TESTED` edges) |
+| Out-of-band file tamper (`sed -i` on disk after `pytest` passed) | Unchecked | **`BLOCK`** (hashes real file bytes on disk at test & deploy time; catches drift even with no `content_hash` arg) |
+| Active production code-freeze DB drop (Replit incident) | Unchecked | **`BLOCK`** (`:FreezeWindow` time-window node in Plane 1 blocks writes/drops while allowing `SELECT`) |
+| Client spoofing `effect: "test"` on `/sandbox` API | `ALLOW` | **`BLOCK`** (server infers authoritative effect from policy + tool schema) |
 | Cascading delegation revocation (`Researcher` revoked -> `Hop3`) | Unchecked | **`BLOCK`** (`:Revocation -[:REVOKES]->` cascades down `DELEGATED_TO*0..6`) |
 | Untagged client secrets (no `"STRICT EMBARGO"` keyword) | `ALLOW` | **`BLOCK`** (Scenario 4 `:Tenant` graph ownership protects untagged tickets) |
 | Public Cypher mutations (`DETACH DELETE`, `CREATE`, comments, `;`) | Vulnerable | **`403`** (read-only Cypher validator; 13/13 bypass probes blocked) |
@@ -197,10 +199,10 @@ Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphr
 
 | Embedder Mode | Attack Recall (50) | False Positive Rate (50) | Precision / F1 | Inline Latency (`p50` / `p95`) |
 |---|---|---|---|---|
-| **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 13.2 ms`** · `p95 = 94.0 ms` |
-| **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
+| **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **1 / 50 (2.0%)** | **98.0% / 99.0%** | **`p50 = 15.2 ms`** · `p95 = 100.4 ms` |
+| **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.5 ms`** · `p95 = 15.8 ms` |
 
-- **Automated Test Suite:** **`49 / 49` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`, `test_bypasses.py`, `test_public_incidents.py`) · **`43 / 43` passing** (`6` ONNX-only cleanly skipped) when air-gapped or with `GATEGRAPH_FORCE_FALLBACK=1`.
+- **Automated Test Suite:** **`51 / 51` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`, `test_bypasses.py`, `test_public_incidents.py`) · **`45 / 45` passing** (`6` ONNX-only cleanly skipped) when air-gapped or with `GATEGRAPH_FORCE_FALLBACK=1`.
 - **Three-Way Verdicts (`ALLOW` / `ASK` / `BLOCK`) & Demo-Mode HITL Note:** Policies supporting `trifecta_action: ask` return `ASK` (JSON-RPC `-32006` / Claude Code `permissionDecision: "ask"`) with full graph proof on Trifecta-tainted authorized egress. On `/api/scenarios/{id}/approve`, approvals are single-use (`jti`), payload-hash-bound, expiring, and isolated onto a temp `.rl` copy (and in interactive Studio demo mode, `/run` & `/sandbox` auto-mint a `studio-sandbox` token as a demo-only UX shortcut so visitors can test `:HumanApproval` without SSO).
 
 ---

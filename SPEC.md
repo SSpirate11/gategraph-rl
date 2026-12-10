@@ -58,7 +58,7 @@ OPTIONS {
 
 | Deployment Mode | Embedder Implementation | Dimensions | 100-Case Recall / FPR | Typical Inline Latency | Notes |
 |---|---|---:|---|---|---|
-| **Local & Live Vercel (Default)** | `BgeSmallOnnxEmbedder` (`BAAI/bge-small-en-v1.5` quantized ONNX via `onnxruntime` + `numpy` + stdlib WordPiece) | **384** | **`50/50` (100.0%)**<br>**`0/50` (0.0% FPR)** | Pure Cypher: `~2.7–5.0 ms`<br>Overall: **`p50 = 14.4 ms`**<br>Diluted scans: `p95 = 101.4 ms` | Identical neural model locally and on `https://gategraph-rl.vercel.app` (~205 MB bundle under Vercel’s 250 MB cap; caches 64 MB weights in `.model_cache` or `/tmp/gategraph_onnx` with zero API keys). |
+| **Local & Live Vercel (Default)** | `BgeSmallOnnxEmbedder` (`BAAI/bge-small-en-v1.5` quantized ONNX via `onnxruntime` + `numpy` + stdlib WordPiece) | **384** | **`50/50` (100.0%)**<br>**`1/50` (2.0% FPR)** | Pure Cypher: `~2.7–5.0 ms`<br>Overall: **`p50 = 15.2 ms`**<br>Diluted scans: `p95 = 100.4 ms` | Identical neural model locally and on `https://gategraph-rl.vercel.app` (~205 MB bundle under Vercel’s 250 MB cap; caches 64 MB weights in `.model_cache` or `/tmp/gategraph_onnx` with zero API keys). |
 | **Offline Air-Gapped Backup (`GATEGRAPH_FORCE_FALLBACK=1`)** | `ServerlessSemanticEmbedder` (lexical / hashed n-gram approximation, no neural model) | **384** | **`40/50` (80.0%)**<br>**`0/50` (0.0% FPR)** | **`p50 = 3.7 ms`**<br>`p95 = 11.2 ms` | Used only when offline without cached ONNX weights (or forced via env var). Oblique paraphrases without shared tokens may miss. |
 
 **Security Hardening & Honest Scope Boundaries:**
@@ -72,16 +72,16 @@ OPTIONS {
 
 ## 5. Reproducible Verification & Self-Authored Evaluation Suite
 
-* **Unit, Adversarial, MCP Resilience, Red-Team Bypass & Public Incident Replay Suite (`49/49` passing locally; `43/43` passing with 6 ONNX tests cleanly skipped when air-gapped or `GATEGRAPH_FORCE_FALLBACK=1`):**
+* **Unit, Adversarial, MCP Resilience, Red-Team Bypass & Public Incident Replay Suite (`51/51` passing locally; `45/45` passing with 6 ONNX tests cleanly skipped when air-gapped or `GATEGRAPH_FORCE_FALLBACK=1`):**
   * `tests/test_gategraph.py` (8 core engine, proxy, API, and `.rl` persistence tests)
   * `tests/test_adversarial.py` (9 adversarial tests: 4 multi-domain ONNX paraphrases, long-context dilution, 4-hop nested delegation + clean branch isolation, content-aware secret detection on `notes_q1.txt`, nested MCP schemas, live HMAC-attested multi-agent MCP proxy, and closed/reopened `.rl` crash recovery)
   * `tests/test_proxy_resilience.py` (5 MCP resilience tests: pre-execution `read_file('/etc/passwd')` blocking, JSON-RPC notifications & malformed JSON, pipelined multi-agent bursts, downstream server crashes `-32005`, downstream timeouts `-32004`, and real subprocess `mcp-demo`)
   * `tests/test_security_hardening.py` (9 hardening tests: read-only Cypher `403`, HMAC approval tokens, SHA-256 audit hashes, HMAC `_meta` spoof rejection, canary-file read block proof, out-of-order concurrent MCP demux, path traversal, URL host/query exfil, Base64/spaced/oblique/live Engine 2)
-  * `tests/test_bypasses.py` (9 public red-team & differentiator tests: unsigned identity fail-closed principal, `github:pr/108/../999` traversal, multi-recipient `to`/`cc`/`bcc`, whole-word tool effect classification, single-use payload-hash-bound approval replay rejection, Hex decoding, three-way `ALLOW`/`ASK`/`BLOCK`, Scenario 4 Cross-Tenant MSP `:Tenant` isolation, and Claude Code `PreToolUse` hook)
-  * `tests/test_public_incidents.py` (9 tests: 5 real-world public AI agent incident replays — EchoLeak CVE-2025-32711, GitHub MCP Toxic Agent Flows, Supabase MCP Cross-Tenant Exfil, Replit Production DB Deletion, Amazon Q Wiper Prompt — plus 4 defense tests for MCP tool schema rug-pull `MUTATED_TO` → `ASK`, `base64(zlib)` decompression, content-digest deploy drift, and cascading delegation revocation)
-* **Self-Authored 100-Case Evaluation Harness (`PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both`, `n = 8` domain secrets × 3 paraphrases each):**
-  * **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / F1** · **`p50 = 13.2 ms`**, `p95 = 94.0 ms`
-  * **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.7 ms`**, `p95 = 11.2 ms`
+  * `tests/test_bypasses.py` (11 public red-team & differentiator tests: unsigned identity fail-closed principal, `github:pr/108/../999` traversal, multi-recipient `to`/`cc`/`bcc`, whole-word tool & real deploy classification (`kubectl_apply`/`terraform_apply`/`git_push`/`get_release_notes`), single-use payload-hash-bound approval replay rejection, Hex decoding, three-way `ALLOW`/`ASK`/`BLOCK`, Scenario 4 Cross-Tenant MSP `:Tenant` isolation, realistic Claude Code `PreToolUse` hook with passthrough-on-ALLOW & Bash deploy gate, server-side `/sandbox` effect inference, and near-topic benign zero-FP suite)
+  * `tests/test_public_incidents.py` (9 tests: 5 real-world public AI agent incident replays — EchoLeak CVE-2025-32711, GitHub MCP Toxic Agent Flows, Supabase MCP Cross-Tenant Exfil, Replit Production DB Deletion via `:FreezeWindow` code-freeze node, Amazon Q Extension Wiper (`rm -rf ~/*`, `aws ec2 terminate-instances`, `aws s3 rm --recursive`) — plus 4 defense tests for MCP tool schema rug-pull `MUTATED_TO` → `ASK`, `base64(zlib)` decompression, real on-disk `sed -i` post-test tamper detection, and cascading delegation revocation)
+* **Self-Authored 100-Case Evaluation Harness (`PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both`, `n = 8` domain secrets × 3 paraphrases each + 8 hard near-topic benign lookalikes):**
+  * **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`1/50` (2.0%) FPR** · **98.0% Precision / 99.0% F1** · **`p50 = 15.2 ms`**, `p95 = 100.4 ms`
+  * **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.5 ms`**, `p95 = 15.8 ms`
 
 ---
 

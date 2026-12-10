@@ -187,7 +187,11 @@ def main() -> None:
     p_mcp.set_defaults(func=cmd_mcp_demo)
 
     p_hook = sub.add_parser("hook", help="Claude Code PreToolUse hook backed by RelateDB (reads JSON from stdin)")
-    p_hook.add_argument("--policy", required=True, help="Path to IntentPolicy YAML")
+    p_hook.add_argument(
+        "--policy",
+        default=str(POLICIES_DIR / "claude_code_policy.yaml"),
+        help="Path to IntentPolicy YAML (default: policies/claude_code_policy.yaml)",
+    )
     p_hook.add_argument("--db", required=True, help="Path to persistent .rl store")
     p_hook.set_defaults(func=cmd_hook)
 

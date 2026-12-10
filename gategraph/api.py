@@ -24,6 +24,7 @@ from gategraph.baseline import BaselineGuardrail
 from gategraph.embedder import get_embedder_mode
 from gategraph.engine import GateGraphEngine, ReadOnlyCypherError, hash_payload, normalize_target
 from gategraph.models import EffectType, ToolCallEvent
+from gategraph.proxy import infer_effect_from_schema
 from gategraph.scenarios import POLICIES_DIR, SCENARIOS, SESSIONS_DIR, run_scenario
 from gategraph.schema import load_policy
 
@@ -313,12 +314,19 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
                 eff_branch_id = str(fallback_agent["branch"])
                 identity_pinned = True
 
+            # Never trust client-supplied `effect` downgrades (e.g. effect='test' on comment_github_pr):
+            # derive the authoritative effect server-side from the policy & whole-word tool schema classifier!
+            policy_effects = {r.tool_name: r.effect for r in policy.tool_rules}
+            server_effect: EffectType = policy_effects.get(req.tool_name) or infer_effect_from_schema(
+                {"name": req.tool_name}
+            )
+
             event = ToolCallEvent(
                 agent_id=eff_agent_id,
                 agent_name=eff_agent_name,
                 branch_id=eff_branch_id,
                 tool_name=req.tool_name,
-                effect=req.effect,
+                effect=server_effect,
                 target=req.target,
                 targets=req.targets,
                 payload=req.payload,
@@ -345,6 +353,7 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
                 "hitl_token": hitl_token,
                 "isolated_sandbox": True,
                 "identity_pinned_fail_closed": identity_pinned,
+                "effect_inferred_server_side": server_effect,
             }
         finally:
             engine.close()

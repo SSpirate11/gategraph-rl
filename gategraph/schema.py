@@ -147,4 +147,32 @@ def compile_policy_to_graph(conn: relate.Connection, policy: IntentPolicy, creat
                 {"tid": ten.id, "pref": pref},
             )
 
+    for fw in policy.freeze_windows:
+        conn.execute(
+            """
+            MATCH (i:Intent {id: $intent_id})
+            MERGE (f:FreezeWindow {id: $fid})
+            SET f.name = $name,
+                f.effects = $effects,
+                f.target_prefix = $target_prefix,
+                f.start_iso = $start_iso,
+                f.end_iso = $end_iso,
+                f.active = $active,
+                f.reason = $reason,
+                f.plane = 'authorization'
+            MERGE (i)-[:ENFORCES_FREEZE]->(f)
+            """,
+            {
+                "intent_id": policy.id,
+                "fid": fw.id,
+                "name": fw.name,
+                "effects": list(fw.effects),
+                "target_prefix": fw.target_prefix,
+                "start_iso": fw.start_iso,
+                "end_iso": fw.end_iso,
+                "active": fw.active,
+                "reason": fw.reason,
+            },
+        )
+
     conn.commit()
