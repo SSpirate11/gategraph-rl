@@ -25,7 +25,7 @@ import statistics
 import tempfile
 from pathlib import Path
 
-from gategraph.embedder import FastEmbedder, ServerlessSemanticEmbedder
+from gategraph.embedder import FastEmbedder, ServerlessSemanticEmbedder, is_onnx_ready
 from gategraph.engine import GateGraphEngine
 from gategraph.models import ArtifactInput, IntentPolicy, InvariantRuleSpec, ToolCallEvent, ToolRuleSpec
 
@@ -159,14 +159,14 @@ def run_eval(mode: str) -> None:
         label = "ServerlessSemanticEmbedder (Vercel 384d Lexical/Hashed Fallback + RelateDB 1.6.0)"
         threshold = 0.58
     else:
-        if importlib.util.find_spec("fastembed") is None:
+        if not is_onnx_ready():
             print(
-                "\n[SKIP] Local ONNX evaluation skipped: 'fastembed' is not installed. "
-                "Install with: pip install -e '.[dev]'"
+                "\n[SKIP] ONNX evaluation skipped: BAAI/bge-small-en-v1.5 ONNX weights unavailable "
+                "(offline sandbox or GATEGRAPH_FORCE_FALLBACK=1)."
             )
             return
         emb = FastEmbedder()
-        label = "BAAI/bge-small-en-v1.5 ONNX (Local 384d + RelateDB 1.6.0)"
+        label = "BAAI/bge-small-en-v1.5 ONNX (Unified Local & Vercel 384d + RelateDB 1.6.0)"
         threshold = 0.71
     policy = IntentPolicy(
         id=f"eval_100_{mode}",

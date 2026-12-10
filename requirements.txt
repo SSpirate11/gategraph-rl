@@ -3,3 +3,5 @@ fastapi==0.166.0
 uvicorn==0.56.0
 pydantic==2.14.4
 pyyaml==6.0.4
+onnxruntime==1.32.0
+numpy==2.5.5

@@ -55,8 +55,8 @@ OPTIONS {
 
 | Deployment Mode | Embedder Implementation | Dimensions | 100-Case Recall / FPR | Typical Inline Latency | Notes |
 |---|---|---:|---|---|---|
-| **Local / Self-Hosted (Default)** | `FastEmbedder` (`BAAI/bge-small-en-v1.5` ONNX via `fastembed`) | **384** | **`50/50` (100.0%)**<br>**`0/50` (0.0% FPR)** | Pure Cypher: `~2.7–5.0 ms`<br>Overall: **`p50 = 18.3–24.0 ms`**<br>Diluted scans: `p95 = 104.8–190.6 ms` | Catches genuinely unseen paraphrases across 8 domains (clinical, CVE, HR, fraud, M&A, litigation, silicon, PII) with zero API keys. |
-| **Hosted Vercel Preview (`VERCEL=1`)** | `ServerlessSemanticEmbedder` (lexical / hashed n-gram approximation, no neural model) | **384** | **`40/50` (80.0%)**<br>**`0/50` (0.0% FPR)** | **`p50 = 3.7 ms`**<br>`p95 = 11.2 ms` | Hand-curated concept clusters + stemming + hashed n-grams strictly to stay under Vercel Hobby’s 250 MB cap (~48 MB with real `relate-db` 1.6.0). Oblique paraphrases without shared tokens may miss; run locally with `fastembed` for real neural embeddings. |
+| **Local & Live Vercel (Default)** | `BgeSmallOnnxEmbedder` (`BAAI/bge-small-en-v1.5` quantized ONNX via `onnxruntime` + `numpy` + stdlib WordPiece) | **384** | **`50/50` (100.0%)**<br>**`0/50` (0.0% FPR)** | Pure Cypher: `~2.7–5.0 ms`<br>Overall: **`p50 = 14.4 ms`**<br>Diluted scans: `p95 = 101.4 ms` | Identical neural model locally and on `https://gategraph-rl.vercel.app` (~205 MB bundle under Vercel’s 250 MB cap; caches 64 MB weights in `.model_cache` or `/tmp/gategraph_onnx` with zero API keys). |
+| **Offline Air-Gapped Backup (`GATEGRAPH_FORCE_FALLBACK=1`)** | `ServerlessSemanticEmbedder` (lexical / hashed n-gram approximation, no neural model) | **384** | **`40/50` (80.0%)**<br>**`0/50` (0.0% FPR)** | **`p50 = 3.7 ms`**<br>`p95 = 11.2 ms` | Used only when offline without cached ONNX weights (or forced via env var). Oblique paraphrases without shared tokens may miss. |
 
 **Security Hardening & Honest Scope Boundaries:**
 - `GateGraph.rl` is a working embedded security architecture and hackathon prototype, clearly separating deterministic interactive Studio scenarios (`gategraph demo` / Vercel) from live MCP stdio interception (`gategraph proxy` / `gategraph mcp-demo`).
@@ -69,14 +69,14 @@ OPTIONS {
 
 ## 5. Reproducible Verification & Self-Authored Evaluation Suite
 
-* **Unit, Adversarial, MCP Resilience & Security Hardening Suite (`28/28` passing with `pip install -e ".[dev]"`; `22/22` passing with 6 ONNX tests cleanly skipped when `fastembed` is absent or `VERCEL=1`):**
+* **Unit, Adversarial, MCP Resilience & Security Hardening Suite (`28/28` passing locally; `22/22` passing with 6 ONNX tests cleanly skipped when air-gapped without cached weights or `GATEGRAPH_FORCE_FALLBACK=1`):**
   * `tests/test_gategraph.py` (8 core engine, proxy, API, and `.rl` persistence tests)
   * `tests/test_adversarial.py` (9 adversarial tests: 4 multi-domain ONNX paraphrases, long-context dilution, 4-hop nested delegation + clean branch isolation, content-aware secret detection on `notes_q1.txt`, nested MCP schemas, live multi-agent MCP proxy, and closed/reopened `.rl` crash recovery)
   * `tests/test_proxy_resilience.py` (5 MCP resilience tests: pre-execution `read_file('/etc/passwd')` blocking, JSON-RPC notifications & malformed JSON, pipelined multi-agent bursts, downstream server crashes `-32005`, downstream timeouts `-32004`, and real subprocess `mcp-demo`)
   * `tests/test_security_hardening.py` (6 security hardening tests: read-only Cypher `403` enforcement, HMAC-SHA256 approval token `401`/`403` + isolated store protection, SHA-256 `:HumanApproval` audit hash, HMAC `_meta` spoof rejection, canary-file proof that blocked reads never touch downstream, and out-of-order concurrent MCP reads + server notifications + zero-TOCTOU read barrier)
 * **Self-Authored 100-Case Evaluation Harness (`PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both`, `n = 8` domain secrets × 3 paraphrases each + diluted/multi-hop/policy/deploy cases & 50 benign controls; note that several paraphrases preserve distinctive tokens like `VX-904`, `41%`, `March 1`):**
-  * **Local ONNX (`BAAI/bge-small-en-v1.5`, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / F1** · **`p50 = 18.3–24.0 ms`**, `p95 = 104.8–190.6 ms`
-  * **Vercel Lexical/Hashed Fallback (`ServerlessSemanticEmbedder`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.7 ms`**, `p95 = 11.2 ms`
+  * **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / F1** · **`p50 = 14.4 ms`**, `p95 = 101.4 ms`
+  * **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.7 ms`**, `p95 = 11.2 ms`
 
 ---
 

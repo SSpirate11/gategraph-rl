@@ -1119,12 +1119,12 @@
       const meta = await api("/api/scenarios");
       scenarios = meta.scenarios;
       presets = meta.preset_cypher;
-      if (meta.embedder_mode === "serverless-384d-fallback") {
-        $("sbHeaderTitle").textContent = "Live Sandbox (Vercel Lexical Fallback)";
-        $("sbEmbedderNote").innerHTML = "Hosted preview uses a slim <strong>lexical / hashed n-gram approximation</strong> (no neural model) to fit Vercel's 250MB cap — oblique paraphrases without shared tokens may miss. Run locally with <code>pip install -e '.[dev]'</code> for real <strong>BAAI/bge-small-en-v1.5 ONNX</strong>.";
-      } else {
+      if (meta.embedder_mode === "onnx-bge-small-en-v1.5-384d") {
         $("sbHeaderTitle").textContent = "Live Sandbox (BAAI/bge-small ONNX 384d)";
-        $("sbEmbedderNote").innerHTML = "Your text is embedded live with local <strong>BAAI/bge-small-en-v1.5 (384d ONNX)</strong> and checked against Relate's native vector index + causal lineage before execution.";
+        $("sbEmbedderNote").innerHTML = "Your text is embedded live with real <strong>BAAI/bge-small-en-v1.5 (384d ONNX)</strong> and checked against Relate's native vector index + causal lineage before execution.";
+      } else {
+        $("sbHeaderTitle").textContent = "Live Sandbox (Offline Lexical Fallback)";
+        $("sbEmbedderNote").innerHTML = "Running offline without ONNX weights — using the zero-dependency <strong>lexical / hashed n-gram approximation</strong>. Enable network access once to cache <strong>BAAI/bge-small-en-v1.5 ONNX</strong>.";
       }
       renderScenarioTabs();
       renderPresets();

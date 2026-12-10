@@ -7,9 +7,9 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ![GateGraph.rl Studio — Multi-Agent Paraphrased Leak Blocked via Relate Vector Index & 3-Hop Lineage](docs/ui_preview.png)
 
 ### Verified Relate Highlights
-* **Real `relate-db 1.6.0`** running in-process locally **and live on Vercel** — zero external server, zero Docker, zero API keys.
+* **Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX)** running in-process **both locally and live on Vercel** — zero external server, zero Docker, zero API keys.
 * **Dual-Plane Graph + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one `.rl` store (multi-hop `DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`, and sliding-window anti-dilution semantic matching).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** (22 core/hardening tests + 6 local ONNX tests) + reproducible **self-authored 100-case benchmark (`n=8` secrets)** reporting Local ONNX (`50/50` Recall, `0/50` FPR) and Vercel Lexical Fallback (`40/50` Recall, `0/50` FPR) separately.
+* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 14.4 ms` on unified ONNX)**.
 
 ---
 
@@ -33,7 +33,7 @@ AI agents fail across **chains of individually normal tool calls** where statele
 ## How it uses Relate
 * **Mode:** `single file` (persistent `.rl` store per session)
 * **Why this mode:**
-  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; `p50 = 18.3–24.0 ms` locally including 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher; `p50 = 3.7 ms` on Vercel’s slim 384d fallback).
+  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; **`p50 = 14.4 ms`** including 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher).
   * **Hybrid Cypher 25 + Native 384-dim Vector Search in one file:** Graph lineage and vector similarity execute together in one query — no separate vector DB.
   * **Portable audit artifact:** Every session persists to a single `.rl` file that survives process restarts, can be committed to Git, audited via Cypher, or served over MCP via `relate serve`.
 * **What the graph models:**
@@ -53,14 +53,11 @@ AI agents fail across **chains of individually normal tool calls** where statele
 git clone https://github.com/SSpirate11/gategraph-rl.git
 cd gategraph-rl
 python3 -m venv .venv
-# Full local install (core + BAAI/bge-small-en-v1.5 ONNX + pytest + httpx):
+# Installs core runtime (relate-db + slim onnxruntime BAAI/bge-small-en-v1.5 + FastAPI) + pytest/httpx:
 .venv/bin/pip install -e ".[dev]"
-
-# Or lightweight install without ONNX (runs Studio + 22/22 core/hardening tests; 6 ONNX tests skip cleanly):
-# .venv/bin/pip install -e ".[test]"
 ```
 
-> **Hosted Demo vs. Local ONNX Transparency Note:** Locally (with `fastembed` installed via `pip install -e ".[dev]"`), `GateGraph.rl` uses real **`BAAI/bge-small-en-v1.5` 384-dim ONNX** neural embeddings. On the hosted Vercel Hobby preview (`https://gategraph-rl.vercel.app`), `VERCEL=1` uses a **lexical / hashed n-gram approximation** (hand-curated concept clusters + stemming + hashed character n-grams — *not* a neural model) strictly to fit Vercel’s 250 MB bundle limit (~48 MB with real `relate-db` 1.6.0). Oblique paraphrases with no shared tokens may miss on the hosted Live Sandbox; run locally with `fastembed` for real neural paraphrase detection.
+> **Unified ONNX Architecture (Local & Live Vercel Identical):** Instead of heavy `fastembed`/`tokenizers`/`huggingface-hub` stacks, `GateGraph.rl` pairs a 45-line stdlib Python BERT WordPiece tokenizer directly with `onnxruntime` + `numpy` (~205 MB total bundle, under Vercel’s 250 MB cap), caching the quantized 64 MB `Qdrant/bge-small-en-v1.5-onnx-Q` weights once on first run (`cosine = 1.000000` match to HuggingFace `FastEmbedder`). Both local runs and `https://gategraph-rl.vercel.app` execute the exact same real 384-dim neural model. A zero-dependency lexical fallback (`ServerlessSemanticEmbedder`) is retained strictly for air-gapped offline environments without cached ONNX weights (or `GATEGRAPH_FORCE_FALLBACK=1`).
 
 ### 1. Launch the Interactive Studio (First Result in <10 Seconds)
 ```bash
@@ -125,10 +122,10 @@ Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphr
 
 | Embedder Mode | Attack Recall (50) | False Positive Rate (50) | Precision / F1 | Inline Latency (`p50` / `p95`) |
 |---|---|---|---|---|
-| **Local ONNX (`BAAI/bge-small-en-v1.5`, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 18.3–24.0 ms`** · `p95 = 104.8–190.6 ms` |
-| **Vercel Lexical/Hashed Fallback (`VERCEL=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
+| **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 14.4 ms`** · `p95 = 101.4 ms` |
+| **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-- **Automated Test Suite:** **`28 / 28` passing** with `pip install -e ".[dev]"` (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only cleanly skipped) without `fastembed` or under `VERCEL=1`.
+- **Automated Test Suite:** **`28 / 28` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only cleanly skipped) in air-gapped environments without cached weights or with `GATEGRAPH_FORCE_FALLBACK=1`.
 - **Public Studio API Guardrails & Demo-Mode HITL Note:**
   - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/`LOAD`/`FOREACH`/comments/multi-statement queries; hard 100-row cap).
   - `/api/scenarios/{id}/approve` verifies an HMAC-SHA256 scope-bound token (`HTTP 401`/`403` on missing/forged/mismatched tokens), records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes on an isolated temp copy so shared `.rl` stores cannot be mutated. **Demo UX caveat:** in the interactive Studio demo, `/run` and `/sandbox` auto-mint a short-lived `studio-sandbox` token for blocked steps so visitors can try the *"Grant :HumanApproval & Retry"* flow without SSO; in real deployments, approval tokens are minted exclusively by an authenticated operator portal sharing `GATEGRAPH_APPROVAL_SECRET` (never returned to agents).

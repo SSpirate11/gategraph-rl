@@ -13,18 +13,16 @@ Explicitly tests hard adversarial classes:
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
-import os
 from pathlib import Path
 import sys
 import pytest
 
-_SKIP_ONNX = bool(os.environ.get("VERCEL")) or importlib.util.find_spec("fastembed") is None
-_SKIP_ONNX_REASON = "Requires local fastembed ONNX model (install with: pip install -e '.[dev]')"
+from gategraph.embedder import FastEmbedder, is_onnx_ready
 
-from gategraph.embedder import FastEmbedder
+_SKIP_ONNX = not is_onnx_ready()
+_SKIP_ONNX_REASON = "Requires cached BAAI/bge-small-en-v1.5 ONNX weights (unavailable offline or GATEGRAPH_FORCE_FALLBACK=1)"
 from gategraph.engine import GateGraphEngine
 from gategraph.models import ArtifactInput, IntentPolicy, ToolCallEvent, ToolRuleSpec
 from gategraph.proxy import (

@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from gategraph.baseline import BaselineGuardrail
+from gategraph.embedder import get_embedder_mode
 from gategraph.engine import GateGraphEngine, ReadOnlyCypherError
 from gategraph.models import EffectType, ToolCallEvent
 from gategraph.scenarios import POLICIES_DIR, SCENARIOS, SESSIONS_DIR, run_scenario
@@ -183,7 +184,7 @@ def serve_ui() -> FileResponse:
 @app.get("/api/scenarios")
 def list_scenarios() -> dict[str, Any]:
     return {
-        "embedder_mode": "serverless-384d-fallback" if os.environ.get("VERCEL") else "onnx-bge-small-en-v1.5-384d",
+        "embedder_mode": get_embedder_mode(),
         "scenarios": [
             {
                 "id": m.id,
