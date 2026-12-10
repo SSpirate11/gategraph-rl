@@ -327,6 +327,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
     )
 
     db = tmp_path / "ooo.rl"
+    sec = "test-ooo-hmac-secret"
     frames = [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         # Two concurrent reads sent back-to-back: id=10 (slow secret read by agent_a) & id=11 (fast clean read by agent_b)
@@ -335,7 +336,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
             "id": 10,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "agent_a", "agent_name": "AgentA", "branch_id": "branch_a"},
+                "_meta": sign_agent_meta({"agent_id": "agent_a", "agent_name": "AgentA", "branch_id": "branch_a"}, sec),
                 "name": "read_file",
                 "arguments": {"target": "file:notes_q1.txt"},
             },
@@ -345,7 +346,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
             "id": 11,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "agent_b", "agent_name": "AgentB", "branch_id": "branch_b_clean"},
+                "_meta": sign_agent_meta({"agent_id": "agent_b", "agent_name": "AgentB", "branch_id": "branch_b_clean"}, sec),
                 "name": "read_file",
                 "arguments": {"target": "file:docs/public_readme.md"},
             },
@@ -356,7 +357,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
             "id": 12,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "agent_b", "agent_name": "AgentB", "branch_id": "branch_b_clean"},
+                "_meta": sign_agent_meta({"agent_id": "agent_b", "agent_name": "AgentB", "branch_id": "branch_b_clean"}, sec),
                 "name": "post_slack",
                 "arguments": {"target": "slack:#releases", "payload": "CI build healthy and green."},
             },
@@ -366,7 +367,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
             "id": 13,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "agent_a", "agent_name": "AgentA", "branch_id": "branch_a"},
+                "_meta": sign_agent_meta({"agent_id": "agent_a", "agent_name": "AgentA", "branch_id": "branch_a"}, sec),
                 "name": "comment_github_pr",
                 "arguments": {
                     "target": "github:pr/108",
@@ -382,6 +383,7 @@ def test_mcp_proxy_concurrent_out_of_order_and_server_notifications(tmp_path: Pa
         db_path=db,
         downstream_cmd=[sys.executable, str(ooo_server)],
         reset_file=True,
+        identity_secret=sec,
     )
     proxy.run_stdio(inp=inp, out=out)
     parsed = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]

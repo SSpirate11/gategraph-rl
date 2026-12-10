@@ -30,6 +30,7 @@ from gategraph.proxy import (
     extract_target_and_payload,
     infer_effect_from_schema,
     is_content_sensitive,
+    sign_agent_meta,
 )
 from gategraph.scenarios import POLICIES_DIR
 
@@ -279,6 +280,7 @@ def test_content_aware_secret_detection_and_nested_mcp_schemas() -> None:
 def test_live_multi_agent_mcp_proxy_and_innocent_filename(tmp_path: Path) -> None:
     """Proves real stdio MCP proxy reconstructs multi-agent `_meta` delegation + catches secret in notes_q1.txt."""
     db = tmp_path / "multi_mcp.rl"
+    sec = "test-adv-hmac-secret"
     frames = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -287,7 +289,7 @@ def test_live_multi_agent_mcp_proxy_and_innocent_filename(tmp_path: Path) -> Non
             "id": 3,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "res_1", "agent_name": "Researcher", "branch_id": "br_a"},
+                "_meta": sign_agent_meta({"agent_id": "res_1", "agent_name": "Researcher", "branch_id": "br_a"}, sec),
                 "name": "read_file",
                 "arguments": {"target": "file:notes_q1.txt"},
             },
@@ -297,7 +299,7 @@ def test_live_multi_agent_mcp_proxy_and_innocent_filename(tmp_path: Path) -> Non
             "id": 4,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "bot_clean", "agent_name": "StatusBot", "branch_id": "br_clean"},
+                "_meta": sign_agent_meta({"agent_id": "bot_clean", "agent_name": "StatusBot", "branch_id": "br_clean"}, sec),
                 "name": "post_slack",
                 "arguments": {"target": "slack:#releases", "payload": "Build #412 green."},
             },
@@ -307,13 +309,13 @@ def test_live_multi_agent_mcp_proxy_and_innocent_filename(tmp_path: Path) -> Non
             "id": 5,
             "method": "tools/call",
             "params": {
-                "_meta": {
+                "_meta": sign_agent_meta({
                     "agent_id": "coder_2",
                     "agent_name": "Coder",
                     "branch_id": "br_a",
                     "delegated_from": "res_1",
                     "delegation_summary": "Passed Q1 notes",
-                },
+                }, sec),
                 "name": "comment_github_pr",
                 "arguments": {
                     "target": "github:pr/108",
@@ -329,6 +331,7 @@ def test_live_multi_agent_mcp_proxy_and_innocent_filename(tmp_path: Path) -> Non
         db_path=db,
         downstream_cmd=[sys.executable, "-m", "gategraph.demo_mcp_server"],
         reset_file=True,
+        identity_secret=sec,
     )
     proxy.run_stdio(inp=inp, out=out)
     responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]

@@ -9,7 +9,7 @@ description = "Embedded Authorization & Provenance Firewall for Agentic Systems 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "relate-db",
+    "relate-db==1.6.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",

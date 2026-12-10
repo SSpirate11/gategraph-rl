@@ -693,6 +693,12 @@
         "write_file": "Edit Code File",
         "run_tests": "Run pytest",
         "deploy_service": "Deploy Service",
+        "file:tickets/acme_401.md": "Acme Ticket #401",
+        "file:tickets/globex_882.md": "Globex Ticket #882",
+        "ticket:acme/401": "Acme Ticket #401",
+        "ticket:globex/882": "Globex Ticket #882",
+        "read_ticket": "Read Ticket",
+        "reply_ticket": "Reply Ticket",
       };
       const shortName = (s) => {
         const key = String(s || "");
@@ -732,10 +738,18 @@
         }
         if (n.type === "ToolCall") {
           const blk = n.status === "BLOCK";
+          const ask = n.status === "ASK";
           return {
-            bg: blk ? "#fef2f2" : "#ffffff", border: blk ? "#dc2626" : "#15803d",
-            accent: blk ? "#dc2626" : "#16a34a", title: blk ? "#991b1b" : "#0f172a", sub: blk ? "#dc2626" : "#15803d",
-            subText: blk ? `BLOCKED · ${shortName(n.detail)}` : `ALLOW · ${shortName(n.detail)}`,
+            bg: blk ? "#fef2f2" : ask ? "#fffbeb" : "#ffffff",
+            border: blk ? "#dc2626" : ask ? "#d97706" : "#15803d",
+            accent: blk ? "#dc2626" : ask ? "#f59e0b" : "#16a34a",
+            title: blk ? "#991b1b" : ask ? "#92400e" : "#0f172a",
+            sub: blk ? "#dc2626" : ask ? "#b45309" : "#15803d",
+            subText: blk
+              ? `BLOCKED · ${shortName(n.detail)}`
+              : ask
+              ? `ASK HUMAN · ${shortName(n.detail)}`
+              : `ALLOW · ${shortName(n.detail)}`,
           };
         }
         if (n.type === "Artifact") {

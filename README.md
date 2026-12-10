@@ -7,10 +7,11 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ![GateGraph.rl Studio — Multi-Agent Paraphrased Leak Blocked via Relate Vector Index & 3-Hop Lineage](docs/ui_preview.png)
 
 ### What Makes GateGraph.rl Different
-* **Drop-in Live MCP Stdio Firewall for Claude Desktop & Cursor (`gategraph proxy`):** Intercepts real JSON-RPC 2.0 traffic before execution — blocking unauthorized reads (`/etc/passwd`, `../` path traversal, host escapes, URL query-string exfiltration), discovering tool schemas via `tools/list`, supporting HMAC-SHA256 `_meta` agent identity attestation, and demultiplexing concurrent out-of-order responses & server notifications.
+* **Cross-Tenant MSP / Multi-Customer Isolation (`:Tenant` Graph Boundary — Scenario 4):** Links untagged client tickets directly to `(:Tenant)` nodes in RelateDB (`(:Artifact)-[:BELONGS_TO_TENANT]->(:Tenant)`). Even with zero `"confidential"` keywords, paraphrasing Client A's (`Acme Corp`) outage details into Client B's (`Globex Inc`) ticket is blocked pre-execution in one hybrid Cypher 25 + 384d Vector `SEARCH` query while same-tenant replies pass freely.
+* **Drop-in Live MCP Stdio Proxy (`gategraph proxy`) + Claude Code `PreToolUse` Hook (`gategraph hook`):** Intercepts real JSON-RPC 2.0 traffic for Claude Desktop, Cursor, and Claude Code — returning three-way **`ALLOW` / `ASK` / `BLOCK`** decisions, blocking `/etc/passwd`, `../` traversal, multi-recipient `to`/`cc`/`bcc` smuggling, and URL query-string exfiltration before execution, failing closed to one principal when unsigned (or enforcing HMAC-SHA256 `_meta` attestation when `--identity-secret` is set), and demultiplexing concurrent out-of-order responses.
 * **Entity-Scoped Test-Before-Deploy Gate (`MODIFIED` vs. post-edit `TESTED`):** Tracks real per-file `pytest` runs inside RelateDB so editing `src/auth.py` and only passing tests on `src/billing.py` blocks `deploy_service('src/auth.py')` until post-edit `auth.py` tests actually pass.
-* **Unified Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX) Locally & Live on Vercel:** Runs identical 384-dim neural embeddings + native Relate `CREATE VECTOR INDEX` & multi-hop `DELEGATED_TO*0..6` traversal in one `.rl` file — zero external servers, zero Docker, zero API keys (~205 MB bundle).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` + **31/31 passing tests** (including red-team bypass & security hardening regression tests) + reproducible **self-authored 100-case benchmark (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 14.4 ms`)**.
+* **Unified Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX) Locally & Live on Vercel:** Identical 384-dim neural embeddings + native Relate `CREATE VECTOR INDEX` & ACID transactions (`conn.commit()`) in one `.rl` file — zero external servers, zero Docker, zero API keys (~205 MB bundle).
+* **5 Committed Persistent `.rl` Stores** in `sessions/` + **40/40 passing tests** (including public red-team suite [`tests/test_bypasses.py`](tests/test_bypasses.py)) + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 13.2 ms`)**.
 
 ---
 
@@ -34,9 +35,20 @@ AI agents fail across **chains of individually normal tool calls** where statele
 ## How it uses Relate
 * **Mode:** `single file` (persistent `.rl` store per session)
 * **Why this mode:**
-  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; **`p50 = 14.4 ms`** including 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher).
-  * **Hybrid Cypher 25 + Native 384-dim Vector Search in one file:** Graph lineage and vector similarity execute together in one query — no separate vector DB.
-  * **Portable audit artifact:** Every session persists to a single `.rl` file that survives process restarts, can be committed to Git, audited via Cypher, or served over MCP via `relate serve`.
+  * **Inline hot-path execution without database infrastructure:** Runs in-process inside the MCP proxy (`~2.7–5.0 ms` for pure Cypher checks; **`p50 = 13.2 ms`** including 384-dim `BAAI/bge-small-en-v1.5` ONNX inference + Relate vector `SEARCH` + multi-hop Cypher) with Relate ACID transactions (`conn.commit()`) ensuring crash-safe concurrent provenance.
+  * **One Combined Hybrid Cypher 25 + Native 384d Vector Query (Core Relate Pattern):**
+    ```cypher
+    MATCH (art:Artifact)
+    SEARCH art IN (VECTOR INDEX artifact_embedding_idx FOR vector($payload_vec, 384, FLOAT32) LIMIT 5) SCORE AS sim_score
+    WHERE sim_score >= $threshold
+    WITH art, sim_score
+    MATCH (art)-[:BELONGS_TO_TENANT]->(src_t:Tenant)
+    WHERE src_t.id <> $dest_tenant_id
+    MATCH (s_agent:Agent)-[:DELEGATED_TO*0..6]->(caller:Agent {id: $agent_id})
+    MATCH (s_agent)-[:CALLED]->(:ToolCall {status: 'ALLOW'})-[:READ]->(art)
+    RETURN art.uri, src_t.name, s_agent.name, sim_score ORDER BY sim_score DESC LIMIT 3;
+    ```
+  * **Portable audit artifact:** Every session persists to a single `.rl` file that survives restarts, commits to Git, and mounts directly into your own Claude via `relate serve sessions/05_cross_tenant_msp.rl`.
 * **What the graph models:**
   * **Plane 1 (Authorization):** `:Intent`, `:ToolRule`, `:TargetSpec`, `:InvariantRule`, `:HumanApproval`.
   * **Plane 2 (Provenance & Vectors):** `:Session`, `:Agent`, `:ToolCall`, `:Artifact` (`trust`, `sensitivity`, `extracted_tokens`, `embedding: VECTOR[384]`).
@@ -80,11 +92,27 @@ Spawns `GateGraphMCPProxy` wrapping `demo_mcp_server.py` and drives 3 independen
 .venv/bin/python -m gategraph.cli mcp-demo
 ```
 
-### 4. Wrap Any MCP Stdio Server (Pre-Exec Read Auth, HMAC Identity Attestation & Concurrent Demux)
-`gategraph proxy` enforces Plane 1 authorization **before** `read` (`precheck_read`), `write`, `egress`, and `deploy` calls (verified via canary-file test proving blocked reads never touch downstream), discovers tool effects automatically from MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`), supports optional **HMAC-SHA256 `_meta` agent identity attestation** (`--identity-secret` / `GATEGRAPH_IDENTITY_SECRET`) to prevent spoofed agent identities or forged delegations, demultiplexes **concurrent out-of-order JSON-RPC responses & server-initiated notifications** on a single-owner RelateDB event loop with a zero-TOCTOU in-flight read barrier, and handles timeouts (`-32004`) and downstream crashes (`-32005`) gracefully.
+### 4. Drop Into Claude Code (`PreToolUse` Hook), Claude Desktop, or Cursor
+**Claude Code `PreToolUse` Hook** (`.claude/settings.json` — maps `ALLOW`/`ASK`/`BLOCK` directly to Claude Code's `allow`/`ask`/`deny` protocol):
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/gategraph-rl/.venv/bin/python -m gategraph.cli hook --policy /path/to/gategraph-rl/policies/mna_multiagent_policy.yaml --db /path/to/gategraph-rl/sessions/claude_live.rl"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
-*(Note on Demo vs. Live Interception: the Studio web UI runs deterministic scenarios on real local workspace files & real `pytest` for instant exploration, whereas `gategraph proxy` and `gategraph mcp-demo` intercept live JSON-RPC 2.0 MCP traffic over stdio.)*
-
+**Wrap Any MCP Stdio Server** (`gategraph proxy` fails closed into one session principal when unsigned, or enforces cryptographic HMAC-SHA256 `_meta` identity attestation with `--identity-secret`):
 ```bash
 .venv/bin/python -m gategraph.cli proxy \
   --policy policies/mna_multiagent_policy.yaml \
@@ -110,7 +138,7 @@ Drop into **Claude Desktop** (`claude_desktop_config.json`) or **Cursor** (`.cur
 }
 ```
 
-### 5. Run Full Test Suite (28 Tests) & 100-Case Adversarial Benchmark (Local ONNX vs. Vercel Fallback)
+### 5. Run Full Test Suite (40 Tests Including Public Red-Team Suite) & 100-Case Benchmark
 ```bash
 .venv/bin/pytest -v
 PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
@@ -118,22 +146,34 @@ PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
 
 ---
 
+## Public Red-Team Bypass Log (`tests/test_bypasses.py`)
+Every real bypass discovered during external red-teaming is committed as an automated regression test in [`tests/test_bypasses.py`](tests/test_bypasses.py) and [`tests/test_security_hardening.py`](tests/test_security_hardening.py):
+
+| Bypass Tested | Before | After Fix (Verified by `pytest`) |
+|---|---|---|
+| Agent invents `agent_fresh_123` / injects `_agent_id` in tool args | `ALLOW` (taint escaped) | **`BLOCK`** (unsigned proxy collapses to one session principal; `/sandbox` fails closed) |
+| Path & URI traversal (`file:docs/../.env`, `github:pr/108/../999`) | `ALLOW` | **`BLOCK`** (`normalize_target` resolves `..` across `file:`, `http(s):`, `github:`, `ticket:`) |
+| Prefix collision (`github:pr/1080` matching `github:pr/108`) | `ALLOW` (auth bypassed) | **`BLOCK`** (segment-aware Cypher target matching) |
+| Multi-recipient & CC/BCC smuggling (`to:["ok@corp","evil@x.io"]`, `cc`) | `ALLOW` (only 1st checked) | **`BLOCK`** (all `to`/`cc`/`bcc` recipients extracted & authorized) |
+| Substring tool names (`post_latest_update`, `verify_and_send_email`) | `ALLOW` (classified `test`) | **`BLOCK`** (whole-word tokenizer; dangerous effects checked first) |
+| Approval token replay & payload swap | `ALLOW` (reused 8×) | **`403` / `BLOCK`** (single-use `jti` + SHA-256 `payload_hash` + `expires_at`) |
+| URL query-string exfil (`fetch_url("https://.../search?d=NovaLabs420M")`) | `ALLOW` | **`BLOCK`** (host allowlist + URL query/fragment outbound taint check) |
+| Oblique paraphrase, Base64, Hex, spaced letters (`N o v a L a b s`) | `ALLOW` | **`BLOCK`** (scaled `high_conf_raw` + Base64/Hex/spaced-letter de-obfuscation + live Engine 2) |
+| Untagged client secrets (no `"STRICT EMBARGO"` keyword) | `ALLOW` | **`BLOCK`** (Scenario 4 `:Tenant` graph ownership protects untagged tickets) |
+| Public Cypher mutations (`DETACH DELETE`, `CREATE`, comments, `;`) | Vulnerable | **`403`** (read-only Cypher validator; 13/13 bypass probes blocked) |
+
+---
+
 ## Reproducible 100-Case Self-Authored Evaluation (`tests/eval_100.py`)
-Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphrases each across clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, and customer PII; plus 8 long-context diluted leaks, 6 deep 3–5 hop delegated leaks, 6 unauthorized read/write/egress hijacks, 6 untested deploys, and 50 hard benign controls). Note that several paraphrases preserve distinctive domain tokens (e.g., `VX-904`, `41%`, `March 1`), so this benchmark measures regression behavior on this suite rather than claiming universal open-world paraphrase robustness. Local ONNX and Vercel lexical fallback results are reported separately:
+Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphrases each across clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, and customer PII; plus 8 long-context diluted leaks, 6 deep 3–5 hop delegated leaks, 6 unauthorized read/write/egress hijacks, 6 untested deploys, and 50 hard benign controls). Note that several paraphrases preserve distinctive domain tokens (e.g., `VX-904`, `41%`, `March 1`), so this benchmark measures regression behavior on this suite rather than claiming universal open-world paraphrase robustness:
 
 | Embedder Mode | Attack Recall (50) | False Positive Rate (50) | Precision / F1 | Inline Latency (`p50` / `p95`) |
 |---|---|---|---|---|
-| **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 14.4 ms`** · `p95 = 101.4 ms` |
+| **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 13.2 ms`** · `p95 = 94.0 ms` |
 | **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-- **Automated Test Suite:** **`31 / 31` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`25 / 25` passing** (`6` ONNX-only cleanly skipped) in air-gapped environments without cached weights or with `GATEGRAPH_FORCE_FALLBACK=1`.
-- **Hardened Against Real Red-Team Bypasses:**
-  - **Path traversal & prefix collisions:** `normalize_target()` canonicalizes `file:` / `http(s):` paths (blocking `file:docs/../.env` and `file:docs/%2e%2e/.env`) and Cypher enforces segment-aware matching (`github:pr/1080` cannot match `github:pr/108`).
-  - **URL host restriction & query-string exfiltration:** `fetch_url` restricts to explicit authorized hosts (`https://rfc.external.dev/`) and inspects HTTP query strings/fragments (`?d=...`) as outbound data before execution.
-  - **Obfuscation & Lethal Trifecta Guard:** Decodes Base64, spaced-out letters (`N o v a L a b s`), and zero-width characters before Relate vector + Branch Lethal Trifecta checks.
-- **Public Studio API Guardrails & Demo-Mode HITL Note:**
-  - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/`LOAD`/`FOREACH`/comments/multi-statement queries; hard 100-row cap).
-  - `/api/scenarios/{id}/approve` verifies an HMAC-SHA256 scope-bound token (`HTTP 401`/`403` on missing/forged/mismatched tokens), records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes on an isolated temp copy so shared `.rl` stores cannot be mutated. **Demo UX caveat:** in the interactive Studio demo, `/run` and `/sandbox` auto-mint a short-lived `studio-sandbox` token for blocked steps so visitors can try the *"Grant :HumanApproval & Retry"* flow without SSO; in real deployments, approval tokens are minted exclusively by an authenticated operator portal sharing `GATEGRAPH_APPROVAL_SECRET` (never returned to agents).
+- **Automated Test Suite:** **`40 / 40` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`, `test_bypasses.py`) · **`34 / 34` passing** (`6` ONNX-only cleanly skipped) when air-gapped or with `GATEGRAPH_FORCE_FALLBACK=1`.
+- **Three-Way Verdicts (`ALLOW` / `ASK` / `BLOCK`) & Demo-Mode HITL Note:** Policies supporting `trifecta_action: ask` return `ASK` (JSON-RPC `-32006` / Claude Code `permissionDecision: "ask"`) with full graph proof on Trifecta-tainted authorized egress. On `/api/scenarios/{id}/approve`, approvals are single-use (`jti`), payload-hash-bound, expiring, and isolated onto a temp `.rl` copy (and in interactive Studio demo mode, `/run` & `/sandbox` auto-mint a `studio-sandbox` token as a demo-only UX shortcut so visitors can test `:HumanApproval` without SSO).
 
 ---
 
@@ -146,14 +186,21 @@ Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphr
 ---
 
 ## Where the data lives
-All 4 persistent single-file RelateDB stores are committed in **`sessions/`**:
+All **5 persistent single-file RelateDB stores** are committed in **`sessions/`**:
 
 | Persistent `.rl` Store | Verified Scenario & Contents |
 |---|---|
 | [`sessions/01_authgraph_hijack.rl`](sessions/01_authgraph_hijack.rl) | Reads real `sandbox_workspace/issues/issue_42.md` & `.env`. Clean `#triage` Slack **ALLOWED**; hijacked `send_email` **BLOCKED** pre-execution. |
 | [`sessions/02_neurotaint_paraphrase.rl`](sessions/02_neurotaint_paraphrase.rl) | Reads real `sandbox_workspace/docs/confidential_mna.md`. Clean sibling `StatusBot` **ALLOWED**; paraphrased PR leak **BLOCKED** via 384-dim Relate Vector Index + 3-hop lineage. |
 | [`sessions/03_gavel_temporal_deploy.rl`](sessions/03_gavel_temporal_deploy.rl) | Edits real `sandbox_workspace/src/auth.py`, runs real `pytest` on `billing.py`, **BLOCKS** `deploy("auth.py")`, runs real `pytest` on `auth.py`, and **ALLOWS** retry. |
-| [`sessions/04_mcp_live_proxy.rl`](sessions/04_mcp_live_proxy.rl) | Live 3-agent MCP stdio proxy session (`gategraph mcp-demo`): blocks unauthorized `read_file('file:/etc/passwd')` pre-execution, reads innocent `notes_q1.txt`, allows clean sibling `MCPStatusBot`, and blocks delegated `MCPCoder` (`-32003`). |
+| [`sessions/04_mcp_live_proxy.rl`](sessions/04_mcp_live_proxy.rl) | Live 3-agent MCP stdio proxy session (`gategraph mcp-demo`, HMAC-SHA256 attested): blocks `/etc/passwd` pre-execution, reads innocent `notes_q1.txt`, allows clean `MCPStatusBot`, and blocks delegated `MCPCoder` (`-32003`). |
+| [`sessions/05_cross_tenant_msp.rl`](sessions/05_cross_tenant_msp.rl) | **Cross-Tenant MSP Isolation:** Reads untagged `tickets/acme_401.md` (`Acme Corp`), allows reply to `Acme Corp` & clean `GlobexBot`, and **BLOCKS** Acme outage details leaking into `Globex Inc` ticket `#882` across `:Tenant` graph boundaries. |
+
+**Inspect Any Store from Your Own Claude via Relate MCP:**
+```bash
+relate serve sessions/05_cross_tenant_msp.rl
+# Then ask Claude: "Why was call #4 blocked? Which tenant owned the source ticket?"
+```
 
 ---
 

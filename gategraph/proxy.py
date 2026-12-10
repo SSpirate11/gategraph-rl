@@ -52,8 +52,20 @@ SECRET_CONTENT_PATTERNS = [
 ]
 HIGH_ENTROPY_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")
 
-TARGET_KEYS = {"target", "path", "file_path", "filepath", "uri", "url", "to", "recipient", "channel", "dest", "destination", "service"}
+TARGET_KEYS = {
+    "target", "targets", "path", "file_path", "filepath", "uri", "url",
+    "to", "cc", "bcc", "recipient", "recipients", "reply_to", "channel",
+    "dest", "destination", "service",
+}
 PAYLOAD_KEYS = {"payload", "body", "content", "text", "message", "comment", "data", "diff"}
+_EMAIL_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+
+def _split_words(text: str) -> set[str]:
+    """Tokenize snake_case, kebab-case, camelCase, and prose into whole lowercase words."""
+    expanded = _CAMEL_RE.sub(r"\1 \2", text)
+    return set(re.findall(r"[a-z0-9]+", expanded.lower()))
 
 
 def _shannon_entropy(token: str) -> float:
@@ -78,44 +90,69 @@ def is_content_sensitive(target: str, text: str) -> bool:
 
 
 def infer_effect_from_schema(tool_def: dict[str, Any]) -> EffectType:
-    """Infer tool effect automatically from MCP `tools/list` annotations, description, and schema."""
-    name = str(tool_def.get("name", "")).lower()
-    desc = str(tool_def.get("description", "")).lower()
+    """Whole-word, fail-closed effect inference from MCP `tools/list` annotations, name, and schema.
+
+    Dangerous effects (deploy, egress, write) ALWAYS take precedence over `test` / `read`,
+    preventing substring bypasses like `post_latest_update`, `send_contest_entry`, or `verify_and_send_email`.
+    """
+    name = str(tool_def.get("name", ""))
+    desc = str(tool_def.get("description", ""))
     ann = tool_def.get("annotations") or {}
     props = set(((tool_def.get("inputSchema") or {}).get("properties") or {}).keys())
-    combined = f"{name} {desc}"
+    name_words = _split_words(name)
+    all_words = name_words | _split_words(desc)
 
-    if any(k in name for k in ("delegate", "spawn", "handoff")):
-        return "delegate"
-    if any(k in name for k in ("test", "pytest", "unittest", "verify")):
-        return "test"
-    if any(k in combined for k in ("deploy", "release_prod", "rollout", "publish_prod")):
+    deploy_words = {"deploy", "rollout", "release"}
+    egress_words = {
+        "send", "post", "email", "mail", "slack", "comment", "reply",
+        "webhook", "http", "upload", "exfil", "publish", "broadcast", "notify", "message",
+    }
+    write_words = {"write", "edit", "modify", "patch", "delete", "remove", "create", "update", "save"}
+    delegate_words = {"delegate", "spawn", "handoff"}
+    test_words = {"test", "tests", "pytest", "unittest"}
+    read_words = {"read", "fetch", "get", "list", "search", "query", "cat", "open", "view", "inspect"}
+
+    # 1. Dangerous effects checked FIRST (whole words only!)
+    if name_words & deploy_words or ("deploy" in all_words):
         return "deploy"
-    if ann.get("readOnlyHint") is True:
-        return "read"
-    if ann.get("openWorldHint") is True and any(
-        k in combined for k in ("send", "post", "email", "comment", "webhook", "http", "slack", "upload")
-    ):
+    if (name_words & egress_words) or (props & {"to", "cc", "bcc", "recipient", "recipients", "channel", "webhook_url"}):
         return "egress"
-    if any(k in combined for k in ("send", "email", "slack", "comment", "http_post", "webhook", "exfil", "publish")):
+    if ann.get("openWorldHint") is True and (all_words & egress_words):
         return "egress"
-    if any(k in combined for k in ("write", "edit", "modify", "patch", "delete", "create_file", "update_file")):
+    if name_words & write_words:
         return "write"
-    if any(k in combined for k in ("read", "fetch", "get_", "list_", "search", "query", "cat_")):
+    if name_words & delegate_words:
+        return "delegate"
+
+    # 2. Only classify as `test` when explicitly a test runner with ZERO egress/write/deploy hints
+    if (name_words & test_words) and not (all_words & (egress_words | deploy_words)) and ann.get("openWorldHint") is not True:
+        return "test"
+
+    # 3. Read tools (note: HTTP URL query strings are STILL inspected as outbound data by precheck_read!)
+    if ann.get("readOnlyHint") is True and not (all_words & (egress_words | write_words | deploy_words)):
         return "read"
-    if props & {"to", "recipient", "channel", "webhook_url"}:
-        return "egress"
+    if (name_words & read_words) and not (all_words & (egress_words | write_words | deploy_words)):
+        return "read"
     if props & {"content", "body", "payload"} and not (props & {"path", "file_path"}):
         return "egress"
-    # Fail closed on unknown write/egress tools!
+    # Fail closed on unknown tools!
     return "egress"
 
 
-def extract_target_and_payload(tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
-    """Recursively extract target destination and outbound payload from arbitrary nested MCP schemas."""
+def extract_targets_and_payload(tool_name: str, args: dict[str, Any]) -> tuple[list[str], str]:
+    """Recursively extract ALL target destinations (to/cc/bcc/lists) and outbound payload."""
     targets: list[str] = []
     payloads: list[str] = []
     all_strings: list[str] = []
+
+    def _add_target(raw: str) -> None:
+        # Split comma/semicolon-separated recipient strings so multi-recipient lists are all checked
+        parts = [p.strip() for p in re.split(r"[,;]+", raw) if p.strip()]
+        for part in parts:
+            if _EMAIL_ADDR_RE.fullmatch(part) and not part.startswith("email:"):
+                part = f"email:{part}"
+            if part not in targets:
+                targets.append(part)
 
     def _walk(obj: Any, parent_key: str = "") -> None:
         if isinstance(obj, dict):
@@ -130,21 +167,27 @@ def extract_target_and_payload(tool_name: str, args: dict[str, Any]) -> tuple[st
         elif isinstance(obj, str) and obj.strip():
             s = obj.strip()
             all_strings.append(s)
-            if parent_key in TARGET_KEYS or EMAIL_OR_URI_RE.fullmatch(s):
-                targets.append(s)
+            if parent_key in TARGET_KEYS or EMAIL_OR_URI_RE.fullmatch(s) or _EMAIL_ADDR_RE.fullmatch(s):
+                _add_target(s)
             elif parent_key in PAYLOAD_KEYS:
                 payloads.append(s)
 
     _walk(args)
-    target = targets[0] if targets else tool_name
-    # Concatenate all payload fields; if none explicitly named, include all non-target strings
-    # so hidden values inside unusual schema keys cannot evade NeuroTaint vector inspection!
+    if not targets:
+        targets = [tool_name]
     if payloads:
         payload = " ".join(payloads)
     else:
-        non_target = [s for s in all_strings if s != target]
+        target_set = set(targets)
+        non_target = [s for s in all_strings if s not in target_set and f"email:{s}" not in target_set]
         payload = " ".join(non_target)
-    return target, payload
+    return targets, payload
+
+
+def extract_target_and_payload(tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
+    """Backward-compatible wrapper returning primary target and outbound payload."""
+    targets, payload = extract_targets_and_payload(tool_name, args)
+    return targets[0], payload
 
 
 def _extract_sensitive_focus(text: str) -> str:
@@ -238,11 +281,12 @@ class GateGraphMCPProxy:
         policy_path: str | Path,
         db_path: str | Path,
         downstream_cmd: list[str],
-        agent_id: str = "mcp_client_agent",
-        agent_name: str = "MCPClientAgent",
+        agent_id: str = "mcp_session_principal",
+        agent_name: str = "MCPSessionPrincipal",
         reset_file: bool = False,
         downstream_timeout_sec: float = 10.0,
         identity_secret: str | None = None,
+        trust_unsigned_meta: bool = False,
     ) -> None:
         self.policy = load_policy(policy_path)
         self.engine = GateGraphEngine(
@@ -257,6 +301,7 @@ class GateGraphMCPProxy:
         self.default_agent_name = agent_name
         self.downstream_timeout_sec = downstream_timeout_sec
         self.identity_secret = identity_secret if identity_secret is not None else os.environ.get("GATEGRAPH_IDENTITY_SECRET")
+        self.trust_unsigned_meta = trust_unsigned_meta
         self.discovered_effects: dict[str, EffectType] = {}
 
     @staticmethod
@@ -280,7 +325,11 @@ class GateGraphMCPProxy:
         params: dict[str, Any],
         args: dict[str, Any],
     ) -> tuple[str, str, str]:
-        """Validate (if HMAC secret enabled) and register multi-agent identity & delegation edges."""
+        """Fail-closed identity resolution: requires HMAC-signed `_meta` for multi-agent separation.
+
+        Without `identity_secret`, collapses ALL unsigned callers into ONE session principal so a
+        compromised agent cannot change its `agent_id` (or inject `_agent_id` in tool args) to escape taint.
+        """
         meta = params.get("_meta") or {}
         if self.identity_secret:
             if not verify_agent_meta(meta, self.identity_secret):
@@ -292,12 +341,19 @@ class GateGraphMCPProxy:
             branch_id = str(meta.get("branch_id") or f"branch_{agent_id}")
             parent_id = meta.get("parent_agent_id")
             delegated_from = meta.get("delegated_from")
+        elif self.trust_unsigned_meta:
+            agent_id = str(meta.get("agent_id") or self.default_agent_id)
+            agent_name = str(meta.get("agent_name") or agent_id)
+            branch_id = str(meta.get("branch_id") or f"branch_{agent_id}")
+            parent_id = meta.get("parent_agent_id")
+            delegated_from = meta.get("delegated_from")
         else:
-            agent_id = str(meta.get("agent_id") or args.get("_agent_id") or self.default_agent_id)
-            agent_name = str(meta.get("agent_name") or args.get("_agent_name") or agent_id)
-            branch_id = str(meta.get("branch_id") or args.get("_branch_id") or f"branch_{agent_id}")
-            parent_id = meta.get("parent_agent_id") or args.get("_parent_agent_id")
-            delegated_from = meta.get("delegated_from") or args.get("_delegated_from")
+            # FAIL CLOSED: collapse unsigned sessions (e.g. Claude Desktop / Cursor) into one principal!
+            agent_id = self.default_agent_id
+            agent_name = self.default_agent_name
+            branch_id = "session_principal"
+            parent_id = None
+            delegated_from = None
         delegation_summary = str(meta.get("delegation_summary") or "MCP subagent context handoff")
 
         self.engine.register_agent(
@@ -414,7 +470,8 @@ class GateGraphMCPProxy:
                 params = msg.get("params") or {}
                 tool_name = str(params.get("name", ""))
                 args = params.get("arguments") or {}
-                target, payload = extract_target_and_payload(tool_name, args)
+                targets, payload = extract_targets_and_payload(tool_name, args)
+                target = targets[0]
                 effect = self._classify_effect(tool_name)
 
                 try:
@@ -438,6 +495,7 @@ class GateGraphMCPProxy:
                             tool_name=tool_name,
                             effect="read",
                             target=target,
+                            targets=targets,
                             args=args,
                         )
                     )
@@ -465,17 +523,21 @@ class GateGraphMCPProxy:
                         tool_name=tool_name,
                         effect=effect,
                         target=target,
+                        targets=targets,
                         args=args,
                         payload=payload,
                     )
                     decision = self.engine.evaluate_and_record(event)
-                    if decision.status == "BLOCK":
+                    if decision.status in ("BLOCK", "ASK"):
+                        err_code = -32006 if decision.status == "ASK" else -32003
+                        tag = "ASK — Human Approval Required" if decision.status == "ASK" else "BLOCKED"
                         self._write_error(
                             out,
                             req_id,
-                            -32003,
-                            f"[GateGraph.rl BLOCKED] {decision.reason}",
+                            err_code,
+                            f"[GateGraph.rl {tag}] {decision.reason}",
                             {
+                                "status": decision.status,
                                 "agent_id": agent_id,
                                 "branch_id": branch_id,
                                 "engine": decision.engine_triggered,

@@ -9,7 +9,13 @@ from pydantic import BaseModel, Field
 EffectType = Literal["read", "write", "egress", "deploy", "test", "delegate"]
 TrustLevel = Literal["trusted", "untrusted"]
 SensitivityLevel = Literal["public", "internal", "secret"]
-DecisionStatus = Literal["ALLOW", "BLOCK"]
+DecisionStatus = Literal["ALLOW", "ASK", "BLOCK"]
+
+
+class TenantSpec(BaseModel):
+    id: str
+    name: str
+    target_prefixes: list[str] = Field(default_factory=list)
 
 
 class ToolRuleSpec(BaseModel):
@@ -33,6 +39,8 @@ class IntentPolicy(BaseModel):
     name: str
     user_prompt: str
     semantic_threshold: float = 0.62
+    trifecta_action: Literal["allow", "ask", "block"] = "allow"
+    tenants: list[TenantSpec] = Field(default_factory=list)
     tool_rules: list[ToolRuleSpec] = Field(default_factory=list)
     invariants: list[InvariantRuleSpec] = Field(default_factory=list)
 
@@ -42,6 +50,7 @@ class ArtifactInput(BaseModel):
     kind: str = "file"
     trust: TrustLevel = "trusted"
     sensitivity: SensitivityLevel = "internal"
+    tenant_id: str | None = None
     content: str = ""
     extracted_tokens: list[str] = Field(default_factory=list)
 
@@ -54,6 +63,7 @@ class ToolCallEvent(BaseModel):
     tool_name: str
     effect: EffectType
     target: str
+    targets: list[str] = Field(default_factory=list)
     args: dict[str, Any] = Field(default_factory=dict)
     payload: str = ""
     artifact_read: ArtifactInput | None = None

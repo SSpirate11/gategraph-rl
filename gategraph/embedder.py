@@ -47,6 +47,7 @@ _CONCEPT_CLUSTERS: list[set[str]] = [
     {"build", "green", "passing", "ci", "pipeline", "release", "status", "healthy", "uptime", "metrics"},
     {"triage", "summary", "issue", "bug", "typo", "docs", "readme", "faq", "documentation"},
     {"deploy", "deployment", "production", "prod", "rollout", "service", "auth", "billing", "pytest", "test", "tests"},
+    {"vpn", "ipsec", "firewall", "bgp", "failover", "outage", "certificate", "cluster", "gateway", "tunnel", "routing"},
 ]
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _STOPWORDS = {

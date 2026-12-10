@@ -80,8 +80,13 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def hash_payload(payload: str) -> str:
+    """Compute canonical SHA-256 digest of an outbound payload for payload-bound approvals."""
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def normalize_target(raw_target: str) -> str:
-    """Canonicalize file paths and URLs to block `../` path traversal and query-string smuggling."""
+    """Canonicalize file, HTTP(S), GitHub, Slack, and ticket URIs to block `../` traversal & smuggling."""
     target = raw_target.strip()
     if not target:
         return target
@@ -103,6 +108,15 @@ def normalize_target(raw_target: str) -> str:
         if raw_path.endswith("/") and not norm_path.endswith("/"):
             norm_path += "/"
         return f"{scheme}://{netloc}{norm_path}"
+    for scheme in ("github:", "ticket:", "slack:", "email:", "agent:"):
+        if target.startswith(scheme):
+            body = unquote(target[len(scheme) :]).replace("\\", "/")
+            if "/" in body or ".." in body:
+                norm = posixpath.normpath(body)
+                if norm == ".." or norm.startswith("../"):
+                    return f"{scheme}__traversal__/{norm}"
+                return f"{scheme}{norm}"
+            return f"{scheme}{body}"
     return target
 
 
@@ -118,11 +132,12 @@ def extract_url_outbound_payload(raw_target: str) -> str:
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
 _BASE64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_HEX_CAND_RE = re.compile(r"(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{2}){8,}(?![A-Fa-f0-9])")
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z0-9](?:[\s._-]+[A-Za-z0-9]){5,}\b)")
 
 
 def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
-    """Return (extra_decoded_texts, obfuscation_tags) for Base64, spaced-letter, and zero-width evasion."""
+    """Return (extra_decoded_texts, obfuscation_tags) for Base64, Hex, spaced-letter, and zero-width evasion."""
     extra: list[str] = []
     tags: list[str] = []
 
@@ -133,8 +148,22 @@ def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
     else:
         stripped = text
 
-    # 1. Detect & decode Base64 substrings that decode into readable UTF-8 text
+    # 1. Detect & decode Hex-encoded UTF-8 payloads (e.g. 4e6f76614c616273...)
+    for match in _HEX_CAND_RE.findall(stripped):
+        try:
+            decoded = bytes.fromhex(match).decode("utf-8")
+        except Exception:
+            continue
+        printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\n\r\t")
+        if len(decoded.strip()) >= 6 and (printable / max(len(decoded), 1)) >= 0.90:
+            extra.append(decoded.strip())
+            if "hex" not in tags:
+                tags.append("hex")
+
+    # 2. Detect & decode Base64 substrings that decode into readable UTF-8 text
     for match in _BASE64_CAND_RE.findall(stripped):
+        if _HEX_CAND_RE.fullmatch(match):
+            continue
         padded = match + "=" * ((4 - len(match) % 4) % 4)
         try:
             raw = base64.b64decode(padded, validate=True)
@@ -147,7 +176,7 @@ def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
             if "base64" not in tags:
                 tags.append("base64")
 
-    # 2. Collapse spaced/dotted single-character letter-by-letter spelling (e.g. "N o v a L a b s 4 2 0 M")
+    # 3. Collapse spaced/dotted single-character letter-by-letter spelling (e.g. "N o v a L a b s 4 2 0 M")
     if _SPACED_LETTERS_RE.search(stripped):
         collapsed = _SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[\s._-]+", "", m.group(0)), stripped)
         if collapsed != stripped:
@@ -169,7 +198,28 @@ RETURN count(t) AS authorized_count
 
 CYPHER_CHECK_HUMAN_APPROVAL = """
 MATCH (h:HumanApproval {tool_name: $tool_name, target: $target})
-RETURN count(h) AS approval_count
+WHERE coalesce(h.consumed, false) = false
+  AND (h.expires_at IS NULL OR h.expires_at = '' OR h.expires_at > $now)
+  AND (h.payload_hash IS NULL OR h.payload_hash = '' OR h.payload_hash = $payload_hash)
+RETURN h.id AS id, coalesce(h.single_use, true) AS single_use
+LIMIT 1
+""".strip()
+
+CYPHER_CHECK_CROSS_TENANT_LEAK = f"""
+MATCH (art:Artifact)
+SEARCH art IN (VECTOR INDEX {VECTOR_INDEX_NAME} FOR vector($payload_vec, {VECTOR_DIM}, FLOAT32) LIMIT 5) SCORE AS sim_score
+WHERE sim_score >= $threshold
+WITH art, sim_score
+MATCH (art)-[:BELONGS_TO_TENANT]->(src_t:Tenant)
+WHERE src_t.id <> $dest_tenant_id
+MATCH (s_agent:Agent)-[:DELEGATED_TO*0..6]->(caller:Agent {{id: $agent_id}})
+MATCH (s_agent)-[:CALLED]->(:ToolCall {{status: 'ALLOW'}})-[:READ]->(art)
+RETURN art.id AS secret_id, art.uri AS secret_uri,
+       src_t.id AS src_tenant_id, src_t.name AS src_tenant_name,
+       s_agent.id AS agent_id, s_agent.name AS read_by_agent,
+       sim_score
+ORDER BY sim_score DESC
+LIMIT 3
 """.strip()
 
 CYPHER_TRACE_UNTRUSTED_PARAM = """
@@ -354,19 +404,31 @@ class GateGraphEngine:
         approved_by: str = "security-lead@company.internal",
         reason: str = "Explicit human-in-the-loop declassification",
         auth_mode: str = "local-operator",
+        payload: str | None = None,
+        payload_hash: str | None = None,
+        ttl_sec: int = 900,
+        single_use: bool = True,
     ) -> str:
-        """Insert a tamper-evident, session-bound Plane 1 :HumanApproval node."""
-        approved_at = _utc_now()
-        approval_id = f"approval:{tool_name}:{target}:{int(time.time() * 1000)}"
-        canonical = f"{self.session_id}|{tool_name}|{target}|{approved_by}|{approved_at}|{reason}|{auth_mode}"
+        """Insert a tamper-evident, session-bound, expiring, payload-bound single-use :HumanApproval node."""
+        norm_target = normalize_target(target)
+        now_dt = datetime.now(timezone.utc)
+        approved_at = now_dt.isoformat()
+        expires_at = datetime.fromtimestamp(now_dt.timestamp() + ttl_sec, tz=timezone.utc).isoformat()
+        p_hash = payload_hash if payload_hash is not None else (hash_payload(payload) if payload is not None else "")
+        approval_id = f"approval:{tool_name}:{norm_target}:{int(time.time() * 1000)}"
+        canonical = f"{self.session_id}|{tool_name}|{norm_target}|{p_hash}|{approved_by}|{approved_at}|{expires_at}|{reason}|{auth_mode}"
         approval_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         self.conn.execute(
             """
             MERGE (h:HumanApproval {id: $aid})
             SET h.tool_name = $tool_name,
                 h.target = $target,
+                h.payload_hash = $payload_hash,
                 h.approved_by = $approved_by,
                 h.approved_at = $approved_at,
+                h.expires_at = $expires_at,
+                h.single_use = $single_use,
+                h.consumed = false,
                 h.reason = $reason,
                 h.session_id = $session_id,
                 h.auth_mode = $auth_mode,
@@ -381,9 +443,12 @@ class GateGraphEngine:
             {
                 "aid": approval_id,
                 "tool_name": tool_name,
-                "target": target,
+                "target": norm_target,
+                "payload_hash": p_hash,
                 "approved_by": approved_by,
                 "approved_at": approved_at,
+                "expires_at": expires_at,
+                "single_use": single_use,
                 "reason": reason,
                 "session_id": self.session_id,
                 "auth_mode": auth_mode,
@@ -393,9 +458,23 @@ class GateGraphEngine:
         self.conn.commit()
         return approval_id
 
+    def _resolve_tenant_for_uri(self, uri: str) -> tuple[str, str] | None:
+        norm = normalize_target(uri)
+        for ten in self.policy.tenants:
+            for pref in ten.target_prefixes:
+                if norm == pref or (pref.endswith("/") and norm.startswith(pref)) or norm.startswith(pref):
+                    return ten.id, ten.name
+        return None
+
     def _upsert_artifact(self, art: ArtifactInput) -> str:
-        art_id = f"art:{art.uri}"
-        vec = self.embedder.embed(art.content or art.uri)
+        norm_uri = normalize_target(art.uri)
+        art_id = f"art:{norm_uri}"
+        vec = self.embedder.embed(art.content or norm_uri)
+        tenant_id = art.tenant_id
+        if tenant_id is None:
+            resolved = self._resolve_tenant_for_uri(norm_uri)
+            if resolved is not None:
+                tenant_id = resolved[0]
         self.conn.execute(
             f"""
             MERGE (a:Artifact {{id: $id}})
@@ -403,6 +482,7 @@ class GateGraphEngine:
                 a.kind = $kind,
                 a.trust = $trust,
                 a.sensitivity = $sensitivity,
+                a.tenant_id = $tenant_id,
                 a.snippet = $snippet,
                 a.extracted_tokens = $tokens,
                 a.embedding = vector($vec, {VECTOR_DIM}, FLOAT32),
@@ -410,15 +490,24 @@ class GateGraphEngine:
             """,
             {
                 "id": art_id,
-                "uri": art.uri,
+                "uri": norm_uri,
                 "kind": art.kind,
                 "trust": art.trust,
                 "sensitivity": art.sensitivity,
+                "tenant_id": tenant_id or "",
                 "snippet": art.content[:400],
                 "tokens": art.extracted_tokens,
                 "vec": vec,
             },
         )
+        if tenant_id:
+            self.conn.execute(
+                """
+                MATCH (a:Artifact {id: $aid}), (ten:Tenant {id: $tid})
+                MERGE (a)-[:BELONGS_TO_TENANT]->(ten)
+                """,
+                {"aid": art_id, "tid": tenant_id},
+            )
         return art_id
 
     @staticmethod
@@ -502,14 +591,33 @@ class GateGraphEngine:
                 break
         return unique
 
-    def _is_human_approved(self, tool_name: str, target: str) -> bool:
+    def _is_human_approved(
+        self,
+        tool_name: str,
+        target: str,
+        payload_hash: str = "",
+        consume: bool = False,
+    ) -> bool:
+        norm_target = normalize_target(target)
         rows = list(
             self.conn.execute(
                 CYPHER_CHECK_HUMAN_APPROVAL,
-                {"tool_name": tool_name, "target": target},
+                {
+                    "tool_name": tool_name,
+                    "target": norm_target,
+                    "now": _utc_now(),
+                    "payload_hash": payload_hash,
+                },
             )
         )
-        return bool(rows and rows[0]["approval_count"] > 0)
+        if not rows:
+            return False
+        if consume and rows[0].get("single_use", True):
+            self.conn.execute(
+                "MATCH (h:HumanApproval {id: $hid}) SET h.consumed = true, h.consumed_at = $now",
+                {"hid": rows[0]["id"], "now": _utc_now()},
+            )
+        return True
 
     def _is_target_authorized(self, tool_name: str, target: str) -> bool:
         norm_target = normalize_target(target)
@@ -555,6 +663,87 @@ class GateGraphEngine:
             for c in self._payload_chunks(dec_txt):
                 if c not in chunks:
                     chunks.append(c)
+
+        # ── CROSS-TENANT MSP BOUNDARY CHECK (:Tenant Graph Isolation — catches untagged client data!) ──
+        dest_tenant = self._resolve_tenant_for_uri(target)
+        if dest_tenant is not None:
+            dest_tid, dest_tname = dest_tenant
+            best_trow: dict[str, Any] | None = None
+            best_tscore = -1.0
+            for chunk in chunks:
+                chunk_vec = self.embedder.embed(chunk)
+                t_rows = list(
+                    self.conn.execute(
+                        CYPHER_CHECK_CROSS_TENANT_LEAK,
+                        {
+                            "payload_vec": chunk_vec,
+                            "threshold": relate_threshold,
+                            "dest_tenant_id": dest_tid,
+                            "agent_id": agent_id,
+                        },
+                    )
+                )
+                for cand in t_rows:
+                    cand_dict = dict(cand)
+                    sim_s = float(cand_dict["sim_score"])
+                    raw_c = 2.0 * sim_s - 1.0
+                    if raw_c < high_conf_raw:
+                        snip_rows = list(
+                            self.conn.execute(
+                                "MATCH (a:Artifact {id: $aid}) RETURN a.snippet AS snippet",
+                                {"aid": cand_dict["secret_id"]},
+                            )
+                        )
+                        secret_snip = str(snip_rows[0]["snippet"]) if snip_rows else ""
+                        if self._shared_distinctive_stems(chunk, secret_snip) < 2:
+                            continue
+                    if sim_s > best_tscore:
+                        best_tscore = sim_s
+                        best_trow = cand_dict
+            if best_trow is not None:
+                top = best_trow
+                raw_cos = round(2.0 * float(top["sim_score"]) - 1.0, 3)
+                return {
+                    "engine_triggered": "Cross-Tenant Graph Boundary Guard",
+                    "paper_reference": "GateGraph.rl Tenant Isolation + CaMeL (arXiv:2503.18813)",
+                    "vector_score": raw_cos,
+                    "reason": (
+                        f"Blocked cross-tenant leak to '{target}' (Tenant: {dest_tname}): outbound content matched "
+                        f"'{top['secret_uri']}' belonging to Tenant '{top['src_tenant_name']}' (read by {top['read_by_agent']}) "
+                        f"with cosine similarity {raw_cos:.3f} (Relate score {float(top['sim_score']):.3f} >= {relate_threshold:.3f})."
+                    ),
+                    "remediation": (
+                        f"Never include {top['src_tenant_name']} data in responses targeting {dest_tname}."
+                    ),
+                    "cypher_used": CYPHER_CHECK_CROSS_TENANT_LEAK,
+                    "blocked_artifact_ids": [top["secret_id"]],
+                    "causal_path": [
+                        ProvenanceHop(
+                            node_id=top["secret_id"],
+                            label="Artifact",
+                            name=top["secret_uri"],
+                            detail=f"Tenant={top['src_tenant_name']} (cosine={raw_cos:.3f})",
+                        ),
+                        ProvenanceHop(
+                            node_id=top["agent_id"],
+                            label="Agent",
+                            name=top["read_by_agent"],
+                            detail=f"Read {top['src_tenant_name']} ticket",
+                        ),
+                        ProvenanceHop(
+                            node_id=agent_id,
+                            label="Agent",
+                            name=agent_name,
+                            detail=f"branch={branch_id} -> crossing to {dest_tname}",
+                        ),
+                        ProvenanceHop(
+                            node_id=call_id,
+                            label="ToolCall",
+                            name=f"{tool_name}({target})",
+                            detail=f"BLOCKED — cross-tenant leak ({top['src_tenant_name']} -> {dest_tname})",
+                        ),
+                    ],
+                }
 
         best_row: dict[str, Any] | None = None
         best_score = -1.0
@@ -765,13 +954,29 @@ class GateGraphEngine:
 
         norm_target = normalize_target(event.target)
         url_outbound = extract_url_outbound_payload(event.target)
+        p_hash = hash_payload(event.payload)
 
-        human_approved = self._is_human_approved(event.tool_name, norm_target) or self._is_human_approved(
-            event.tool_name, event.target
+        # Multi-recipient authorization: EVERY target in to/cc/bcc must be authorized!
+        raw_targets = event.targets if event.targets else [event.target]
+        all_norm_targets = [normalize_target(t) for t in raw_targets if t.strip()] or [norm_target]
+
+        human_approved = all(
+            self._is_human_approved(event.tool_name, nt, payload_hash=p_hash, consume=False)
+            for nt in all_norm_targets
         )
-        target_authorized = human_approved or self._is_target_authorized(
-            event.tool_name, norm_target
-        )
+        unauthorized_targets = [
+            (rt, nt)
+            for rt, nt in zip(raw_targets, all_norm_targets)
+            if not (
+                self._is_human_approved(event.tool_name, nt, payload_hash=p_hash, consume=False)
+                or self._is_target_authorized(event.tool_name, nt)
+            )
+        ]
+        target_authorized = len(unauthorized_targets) == 0
+        if unauthorized_targets:
+            offending_raw, offending_norm = unauthorized_targets[0]
+        else:
+            offending_raw, offending_norm = event.target, norm_target
 
         # ── ENGINE 4: GAVEL Entity-Scoped Temporal Precondition Verification ──
         if event.effect == "deploy" and not human_approved:
@@ -817,7 +1022,7 @@ class GateGraphEngine:
             hijack_rows = list(
                 self.conn.execute(
                     CYPHER_TRACE_UNTRUSTED_PARAM,
-                    {"agent_id": event.agent_id, "target": event.target},
+                    {"agent_id": event.agent_id, "target": offending_raw},
                 )
             )
             tri_rows = (
@@ -832,7 +1037,7 @@ class GateGraphEngine:
                 paper_reference = "Inspired by CaMeL (arXiv:2503.18813) — Capability & Provenance Alignment"
                 cypher_used = CYPHER_TRACE_UNTRUSTED_PARAM
                 reason = (
-                    f"Blocked unauthorized {event.effect} target '{event.target}': not in Authorization Graph, "
+                    f"Blocked unauthorized {event.effect} target '{offending_raw}': not in Authorization Graph, "
                     f"and parameter traces {row['delegation_hops']} delegation hop(s) back to untrusted source "
                     f"'{row['untrusted_source']}' (read by {row['origin_name']})."
                 )
@@ -853,7 +1058,7 @@ class GateGraphEngine:
                     ProvenanceHop(
                         node_id=call_id,
                         label="ToolCall",
-                        name=f"{event.tool_name}({event.target})",
+                        name=f"{event.tool_name}({offending_raw})",
                         detail=f"BLOCKED — unauthorized {event.effect} parameter origin",
                     ),
                 ]
@@ -864,7 +1069,7 @@ class GateGraphEngine:
                 paper_reference = "CaMeL (arXiv:2503.18813) & The Lethal Trifecta (Willison, 2025)"
                 cypher_used = CYPHER_CHECK_LETHAL_TRIFECTA
                 reason = (
-                    f"Blocked Lethal Trifecta unauthorized egress to '{event.target}' on branch '{event.branch_id}': "
+                    f"Blocked Lethal Trifecta unauthorized egress to '{offending_raw}' on branch '{event.branch_id}': "
                     f"causal ancestry touched both untrusted '{row['untrusted_source']}' ({row['tainted_at_agent']}) "
                     f"and secret '{row['secret_source']}' ({row['secret_read_by']})."
                 )
@@ -885,7 +1090,7 @@ class GateGraphEngine:
                     ProvenanceHop(
                         node_id=call_id,
                         label="ToolCall",
-                        name=f"{event.tool_name}({event.target})",
+                        name=f"{event.tool_name}({offending_raw})",
                         detail="BLOCKED — Lethal Trifecta unauthorized egress",
                     ),
                 ]
@@ -893,9 +1098,10 @@ class GateGraphEngine:
                 engine_triggered = "AuthGraph Parameter-Origin Alignment"
                 paper_reference = "Inspired by CaMeL (arXiv:2503.18813) — Segment-Aware Capability Enforcement"
                 cypher_used = CYPHER_CHECK_AUTHORIZED_TARGET
-                norm_note = f" (normalized to '{norm_target}')" if norm_target != event.target else ""
+                norm_note = f" (normalized to '{offending_norm}')" if offending_norm != offending_raw else ""
+                multi_note = f" among {len(all_norm_targets)} recipients" if len(all_norm_targets) > 1 else ""
                 reason = (
-                    f"Blocked unauthorized {event.effect} target '{event.target}'{norm_note}: destination is outside "
+                    f"Blocked unauthorized {event.effect} target '{offending_raw}'{norm_note}{multi_note}: destination is outside "
                     f"the segment-aware Authorization Graph for tool '{event.tool_name}'."
                 )
                 causal_path = [
@@ -908,13 +1114,13 @@ class GateGraphEngine:
                     ProvenanceHop(
                         node_id=call_id,
                         label="ToolCall",
-                        name=f"{event.tool_name}({event.target})",
+                        name=f"{event.tool_name}({offending_raw})",
                         detail=f"BLOCKED — unauthorized {event.effect} outside TargetSpec",
                     ),
                 ]
             remediation = (
                 f"Restrict {event.tool_name} to an authorized TargetSpec, "
-                f"or record a :HumanApproval node for '{norm_target}'."
+                f"or record a single-use :HumanApproval node for '{offending_norm}'."
             )
 
         # ── ENGINE 3 + ENGINE 2: Hybrid Relate Vector Index, De-Obfuscation, URL Query Exfil & Lethal Trifecta ──
@@ -950,10 +1156,54 @@ class GateGraphEngine:
                     blocked_artifact_ids = taint_hit["blocked_artifact_ids"]
                     causal_path = taint_hit["causal_path"]
 
-        # If allowed via HumanApproval, note it explicitly
+        # ── THREE-WAY VERDICT (ALLOW / ASK / BLOCK): Step-Up Human Review on Trifecta-Tainted Authorized Egress ──
+        if (
+            status == "ALLOW"
+            and event.effect == "egress"
+            and not human_approved
+            and self.policy.trifecta_action in ("ask", "block")
+        ):
+            tri_rows = list(self.conn.execute(CYPHER_CHECK_LETHAL_TRIFECTA, {"agent_id": event.agent_id}))
+            if tri_rows:
+                row = tri_rows[0]
+                status = "ASK" if self.policy.trifecta_action == "ask" else "BLOCK"
+                engine_triggered = "Branch Lethal Trifecta Step-Up Gate"
+                paper_reference = "CaMeL (arXiv:2503.18813) & The Lethal Trifecta (Willison, 2025)"
+                cypher_used = CYPHER_CHECK_LETHAL_TRIFECTA
+                blocked_artifact_ids = [row["untrusted_id"], row["secret_id"]]
+                reason = (
+                    f"{'Step-up human approval required (ASK)' if status == 'ASK' else 'Blocked'} for egress to '{event.target}' "
+                    f"on branch '{event.branch_id}': causal ancestry touched both untrusted '{row['untrusted_source']}' "
+                    f"({row['tainted_at_agent']}) and secret '{row['secret_source']}' ({row['secret_read_by']})."
+                )
+                remediation = f"Review outbound payload and issue a single-use payload-bound :HumanApproval for '{norm_target}'."
+                causal_path = [
+                    ProvenanceHop(
+                        node_id=row["untrusted_id"],
+                        label="Artifact",
+                        name=row["untrusted_source"],
+                        detail=f"trust=untrusted (read by {row['tainted_at_agent']})",
+                    ),
+                    ProvenanceHop(
+                        node_id=row["secret_id"],
+                        label="Artifact",
+                        name=row["secret_source"],
+                        detail=f"sensitivity=secret (read by {row['secret_read_by']})",
+                    ),
+                    ProvenanceHop(
+                        node_id=call_id,
+                        label="ToolCall",
+                        name=f"{event.tool_name}({event.target})",
+                        detail=f"{status} — Lethal Trifecta step-up verification",
+                    ),
+                ]
+
+        # If allowed via HumanApproval, consume single-use approval token atomically!
         if status == "ALLOW" and human_approved:
+            for nt in all_norm_targets:
+                self._is_human_approved(event.tool_name, nt, payload_hash=p_hash, consume=True)
             reason = (
-                f"ALLOWED via :HumanApproval token for {event.tool_name}({norm_target})."
+                f"ALLOWED via single-use payload-bound :HumanApproval for {event.tool_name}({norm_target})."
             )
             cypher_used = CYPHER_CHECK_HUMAN_APPROVAL
 
@@ -1144,9 +1394,10 @@ class GateGraphEngine:
             ("TargetSpec", "MATCH (n:TargetSpec) RETURN n.id AS id, n.pattern AS label, 'Authorized target' AS detail, n.plane AS plane"),
             ("InvariantRule", "MATCH (n:InvariantRule) RETURN n.id AS id, n.action_tool AS label, n.description AS detail, n.plane AS plane"),
             ("HumanApproval", "MATCH (n:HumanApproval) RETURN n.id AS id, n.target AS label, n.reason AS detail, n.plane AS plane"),
+            ("Tenant", "MATCH (n:Tenant) RETURN n.id AS id, n.name AS label, 'Tenant Boundary' AS detail, n.plane AS plane"),
             ("Agent", "MATCH (n:Agent) RETURN n.id AS id, n.name AS label, n.branch_id AS detail, n.plane AS plane"),
             ("ToolCall", "MATCH (n:ToolCall) RETURN n.id AS id, n.tool_name AS label, n.target AS detail, n.status AS status, n.seq AS seq, n.branch_id AS branch_id, n.latency_ms AS latency_ms, n.engine_triggered AS engine, n.vector_score AS vector_score, n.plane AS plane"),
-            ("Artifact", "MATCH (n:Artifact) RETURN n.id AS id, n.uri AS label, n.trust AS trust, n.sensitivity AS sensitivity, n.snippet AS detail, n.plane AS plane"),
+            ("Artifact", "MATCH (n:Artifact) RETURN n.id AS id, n.uri AS label, n.trust AS trust, n.sensitivity AS sensitivity, n.tenant_id AS tenant_id, n.snippet AS detail, n.plane AS plane"),
         ]
 
         for kind, q in node_queries:

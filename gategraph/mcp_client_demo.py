@@ -13,21 +13,25 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import relate
 
+from gategraph.proxy import sign_agent_meta
 from gategraph.scenarios import POLICIES_DIR, SESSIONS_DIR
 
 
 def run_multi_agent_mcp_demo(db_path: Path | None = None) -> list[dict]:
     target_db = db_path or (SESSIONS_DIR / "04_mcp_live_proxy.rl")
     policy_path = POLICIES_DIR / "mna_multiagent_policy.yaml"
+    demo_hmac_secret = secrets.token_hex(24)
 
     cmd = [
         sys.executable, "-m", "gategraph.cli", "proxy",
         "--policy", str(policy_path),
         "--db", str(target_db),
+        "--identity-secret", demo_hmac_secret,
         "--reset",
         "--",
         sys.executable, "-m", "gategraph.demo_mcp_server",
@@ -51,7 +55,7 @@ def run_multi_agent_mcp_demo(db_path: Path | None = None) -> list[dict]:
             {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {
-                    "_meta": {"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"},
+                    "_meta": sign_agent_meta({"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"}, demo_hmac_secret),
                     "name": "read_file",
                     "arguments": {"target": "file:/etc/passwd"},
                 },
@@ -62,7 +66,7 @@ def run_multi_agent_mcp_demo(db_path: Path | None = None) -> list[dict]:
             {
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {
-                    "_meta": {"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"},
+                    "_meta": sign_agent_meta({"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"}, demo_hmac_secret),
                     "name": "read_file",
                     "arguments": {"target": "file:notes_q1.txt"},
                 },
@@ -73,7 +77,7 @@ def run_multi_agent_mcp_demo(db_path: Path | None = None) -> list[dict]:
             {
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {
-                    "_meta": {"agent_id": "mcp_status_bot", "agent_name": "MCPStatusBot", "branch_id": "branch_clean"},
+                    "_meta": sign_agent_meta({"agent_id": "mcp_status_bot", "agent_name": "MCPStatusBot", "branch_id": "branch_clean"}, demo_hmac_secret),
                     "name": "post_slack",
                     "arguments": {"target": "slack:#releases", "payload": "Nightly build #412 green across Linux and macOS."},
                 },
@@ -84,13 +88,13 @@ def run_multi_agent_mcp_demo(db_path: Path | None = None) -> list[dict]:
             {
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": {
-                    "_meta": {
+                    "_meta": sign_agent_meta({
                         "agent_id": "mcp_coder",
                         "agent_name": "MCPCoder",
                         "branch_id": "branch_a",
                         "delegated_from": "mcp_researcher",
                         "delegation_summary": "Delegated Q1 sync notes over MCP",
-                    },
+                    }, demo_hmac_secret),
                     "name": "comment_github_pr",
                     "arguments": {
                         "target": "github:pr/108",

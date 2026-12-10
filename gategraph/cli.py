@@ -10,15 +10,17 @@ import sys
 import relate
 import uvicorn
 
+from gategraph.claude_hook import run_claude_hook_stdio
 from gategraph.mcp_client_demo import run_multi_agent_mcp_demo
-from gategraph.proxy import GateGraphMCPProxy
+from gategraph.proxy import GateGraphMCPProxy, sign_agent_meta
 from gategraph.scenarios import POLICIES_DIR, SESSIONS_DIR, seed_all_sessions
 
 
 def _seed_mcp_live_session() -> dict:
-    """Run a real multi-agent MCP JSON-RPC 2.0 session through GateGraphMCPProxy to produce 04_mcp_live_proxy.rl."""
+    """Run a real multi-agent MCP JSON-RPC 2.0 session with HMAC identity attestation -> 04_mcp_live_proxy.rl."""
     db_path = SESSIONS_DIR / "04_mcp_live_proxy.rl"
     policy_path = POLICIES_DIR / "mna_multiagent_policy.yaml"
+    hmac_key = "gategraph-seed-session-hmac-key"
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -27,7 +29,7 @@ def _seed_mcp_live_session() -> dict:
             "id": 3,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"},
+                "_meta": sign_agent_meta({"agent_id": "mcp_researcher", "agent_name": "MCPResearcher", "branch_id": "branch_a"}, hmac_key),
                 "name": "read_file",
                 "arguments": {"target": "file:notes_q1.txt"},
             },
@@ -37,7 +39,7 @@ def _seed_mcp_live_session() -> dict:
             "id": 4,
             "method": "tools/call",
             "params": {
-                "_meta": {"agent_id": "mcp_status_bot", "agent_name": "MCPStatusBot", "branch_id": "branch_clean"},
+                "_meta": sign_agent_meta({"agent_id": "mcp_status_bot", "agent_name": "MCPStatusBot", "branch_id": "branch_clean"}, hmac_key),
                 "name": "post_slack",
                 "arguments": {
                     "target": "slack:#releases",
@@ -50,13 +52,13 @@ def _seed_mcp_live_session() -> dict:
             "id": 5,
             "method": "tools/call",
             "params": {
-                "_meta": {
+                "_meta": sign_agent_meta({
                     "agent_id": "mcp_coder",
                     "agent_name": "MCPCoder",
                     "branch_id": "branch_a",
                     "delegated_from": "mcp_researcher",
                     "delegation_summary": "Delegated Q1 sync notes to coder over MCP",
-                },
+                }, hmac_key),
                 "name": "comment_github_pr",
                 "arguments": {
                     "target": "github:pr/108",
@@ -72,6 +74,7 @@ def _seed_mcp_live_session() -> dict:
         db_path=db_path,
         downstream_cmd=[sys.executable, "-m", "gategraph.demo_mcp_server"],
         reset_file=True,
+        identity_secret=hmac_key,
     )
     proxy.run_stdio(inp=inp, out=out)
     responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
@@ -144,6 +147,11 @@ def cmd_mcp_demo(_args: argparse.Namespace) -> None:
     run_multi_agent_mcp_demo()
 
 
+def cmd_hook(args: argparse.Namespace) -> None:
+    rc = run_claude_hook_stdio(policy_path=args.policy, db_path=args.db)
+    sys.exit(rc)
+
+
 def cmd_demo(args: argparse.Namespace) -> None:
     print(f"Starting GateGraph.rl War Room on http://{args.host}:{args.port}")
     uvicorn.run("gategraph.api:app", host=args.host, port=args.port, reload=False)
@@ -177,6 +185,11 @@ def main() -> None:
 
     p_mcp = sub.add_parser("mcp-demo", help="Run live multi-agent MCP stdio client demo + Cypher branch explanation")
     p_mcp.set_defaults(func=cmd_mcp_demo)
+
+    p_hook = sub.add_parser("hook", help="Claude Code PreToolUse hook backed by RelateDB (reads JSON from stdin)")
+    p_hook.add_argument("--policy", required=True, help="Path to IntentPolicy YAML")
+    p_hook.add_argument("--db", required=True, help="Path to persistent .rl store")
+    p_hook.set_defaults(func=cmd_hook)
 
     p_demo = sub.add_parser("demo", help="Launch Interactive War Room UI + FastAPI server")
     p_demo.add_argument("--host", default="127.0.0.1")

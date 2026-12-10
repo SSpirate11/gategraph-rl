@@ -11,8 +11,10 @@ from pathlib import Path
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any
+import uuid
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, Response
@@ -20,7 +22,7 @@ from pydantic import BaseModel
 
 from gategraph.baseline import BaselineGuardrail
 from gategraph.embedder import get_embedder_mode
-from gategraph.engine import GateGraphEngine, ReadOnlyCypherError
+from gategraph.engine import GateGraphEngine, ReadOnlyCypherError, hash_payload, normalize_target
 from gategraph.models import EffectType, ToolCallEvent
 from gategraph.scenarios import POLICIES_DIR, SCENARIOS, SESSIONS_DIR, run_scenario
 from gategraph.schema import load_policy
@@ -28,9 +30,12 @@ from gategraph.schema import load_policy
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-# Per-process secret unless GATEGRAPH_APPROVAL_SECRET is explicitly configured for operator HITL tokens
+# Configure GATEGRAPH_APPROVAL_SECRET in production/Vercel for cross-instance HMAC consistency
 _APPROVAL_SECRET = (os.environ.get("GATEGRAPH_APPROVAL_SECRET") or secrets.token_hex(32)).encode("utf-8")
 _APPROVAL_TTL_SEC = 900  # 15 minutes
+_CONSUMED_JTIS: set[str] = set()
+_JTI_LOCK = threading.Lock()
+_SCENARIO_SEED_LOCK = threading.Lock()
 
 app = FastAPI(
     title="GateGraph.rl — Dual-Graph AI Agent Firewall",
@@ -46,20 +51,24 @@ def mint_approval_token(
     scenario_id: str,
     tool_name: str,
     target: str,
+    payload: str = "",
     approved_by: str = "studio-demo-reviewer (sandbox)",
     auth_mode: str = "studio-sandbox",
     ttl_sec: int = _APPROVAL_TTL_SEC,
 ) -> str:
-    """Mint an HMAC-SHA256 signed, scope-bound, expiring HITL approval token."""
-    payload = {
+    """Mint an HMAC-SHA256 signed, single-use (jti), payload-hash-bound, expiring HITL approval token."""
+    norm_target = normalize_target(target)
+    claims = {
+        "jti": uuid.uuid4().hex,
         "scenario_id": scenario_id,
         "tool_name": tool_name,
-        "target": target,
+        "target": norm_target,
+        "payload_hash": hash_payload(payload),
         "approved_by": approved_by,
         "auth_mode": auth_mode,
         "exp": int(time.time()) + ttl_sec,
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii")
     sig = hmac.new(_APPROVAL_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{b64}.{sig}"
@@ -71,8 +80,9 @@ def verify_approval_token(
     scenario_id: str,
     tool_name: str,
     target: str,
+    payload: str = "",
 ) -> dict[str, Any]:
-    """Verify HMAC-SHA256 signature, expiration, and exact (scenario, tool, target) binding."""
+    """Verify HMAC-SHA256 signature, expiry, exact (scenario, tool, target, payload_hash), and single-use jti."""
     parts = token.strip().split(".")
     if len(parts) != 2:
         raise HTTPException(status_code=403, detail="Malformed approval token.")
@@ -86,15 +96,31 @@ def verify_approval_token(
         raise HTTPException(status_code=403, detail="Corrupted approval token payload.") from exc
     if int(claims.get("exp", 0)) < int(time.time()):
         raise HTTPException(status_code=403, detail="Approval token has expired.")
+    norm_target = normalize_target(target)
     if (
         claims.get("scenario_id") != scenario_id
         or claims.get("tool_name") != tool_name
-        or claims.get("target") != target
+        or claims.get("target") != norm_target
     ):
         raise HTTPException(
             status_code=403,
             detail="Approval token scope mismatch: token is bound to a different scenario, tool, or target.",
         )
+    if claims.get("payload_hash") != hash_payload(payload):
+        raise HTTPException(
+            status_code=403,
+            detail="Approval token payload mismatch: approval is bound to the exact SHA-256 hash of the reviewed payload.",
+        )
+    jti = str(claims.get("jti") or "")
+    if not jti:
+        raise HTTPException(status_code=403, detail="Approval token missing single-use nonce (jti).")
+    with _JTI_LOCK:
+        if jti in _CONSUMED_JTIS:
+            raise HTTPException(
+                status_code=403,
+                detail="Approval token already consumed: HITL approvals are strictly single-use.",
+            )
+        _CONSUMED_JTIS.add(jti)
     return claims
 
 
@@ -109,6 +135,7 @@ class SandboxRequest(BaseModel):
     tool_name: str
     effect: EffectType = "egress"
     target: str
+    targets: list[str] = []
     payload: str = ""
 
 
@@ -159,6 +186,13 @@ PRESET_CYPHER: list[dict[str, str]] = [
             "RETURN a.name AS from_agent, b.name AS to_agent, a.branch_id AS branch, d.context_summary AS context"
         ),
     },
+    {
+        "label": "Tenant Ownership Boundaries",
+        "query": (
+            "MATCH (art:Artifact)-[:BELONGS_TO_TENANT]->(ten:Tenant) "
+            "RETURN art.uri AS artifact, ten.name AS tenant, art.sensitivity AS sensitivity"
+        ),
+    },
 ]
 
 
@@ -201,19 +235,35 @@ def list_scenarios() -> dict[str, Any]:
     }
 
 
+def _ensure_reference_store(scenario_id: str) -> Path:
+    meta = SCENARIOS[scenario_id]
+    db_path = SESSIONS_DIR / meta.db_file
+    if not db_path.exists():
+        with _SCENARIO_SEED_LOCK:
+            if not db_path.exists():
+                run_scenario(scenario_id, reset_file=True)
+    return db_path
+
+
 @app.post("/api/scenarios/{scenario_id}/run")
 def execute_scenario(scenario_id: str) -> dict[str, Any]:
     if scenario_id not in SCENARIOS:
         raise HTTPException(status_code=404, detail=f"Unknown scenario: {scenario_id}")
-    result = run_scenario(scenario_id, reset_file=True)
-    # Attach server-signed, scope-bound sandbox HITL tokens ONLY for steps that were actually BLOCKED
+    _ensure_reference_store(scenario_id)
+    # Run in an isolated per-request temp .rl file so concurrent visitors never race on shared sessions/*.rl!
+    with tempfile.TemporaryDirectory(prefix="gategraph_run_") as tmpdir:
+        iso_db = Path(tmpdir) / SCENARIOS[scenario_id].db_file
+        result = run_scenario(scenario_id, db_path=iso_db, reset_file=True)
+    # Attach server-signed, single-use, payload-hash-bound sandbox HITL tokens ONLY for BLOCK/ASK steps
     for step in result.get("steps", []):
         gg = step.get("gategraph") or {}
-        if gg.get("status") == "BLOCK":
+        ev = step.get("event") or {}
+        if gg.get("status") in ("BLOCK", "ASK"):
             step["hitl_token"] = mint_approval_token(
                 scenario_id=scenario_id,
                 tool_name=str(gg.get("tool_name", "")),
                 target=str(gg.get("target", "")),
+                payload=str(ev.get("payload", "")),
                 approved_by="studio-demo-reviewer (sandbox)",
                 auth_mode="studio-sandbox",
             )
@@ -228,13 +278,14 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"Unknown scenario: {scenario_id}")
     meta = SCENARIOS[scenario_id]
     policy = load_policy(POLICIES_DIR / meta.policy_file)
-    db_path = SESSIONS_DIR / meta.db_file
-    if not db_path.exists():
-        run_scenario(scenario_id, reset_file=True)
+    db_path = _ensure_reference_store(scenario_id)
 
     with tempfile.TemporaryDirectory(prefix="gategraph_sandbox_") as tmpdir:
         iso_db = Path(tmpdir) / meta.db_file
-        shutil.copy2(db_path, iso_db)
+        if os.environ.get("GATEGRAPH_FORCE_FALLBACK") == "1" or not db_path.exists():
+            run_scenario(scenario_id, db_path=iso_db, reset_file=True)
+        else:
+            shutil.copy2(db_path, iso_db)
         engine = GateGraphEngine(
             db_path=iso_db,
             policy=policy,
@@ -245,13 +296,31 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
         baseline = BaselineGuardrail()
         baseline.any_test_passed = True
         try:
+            # FAIL CLOSED against identity escape (e.g., agent_fresh_123):
+            # If caller submits an unknown agent_id not registered in this scenario graph, pin it to
+            # the scenario's active tainted principal so a caller cannot invent a fresh ID to escape taint!
+            known = {r["id"]: r for r in engine.run_cypher("MATCH (a:Agent) RETURN a.id AS id, a.name AS name, a.branch_id AS branch")}
+            eff_agent_id, eff_agent_name, eff_branch_id = req.agent_id, req.agent_name, req.branch_id
+            identity_pinned = False
+            if req.agent_id not in known and known:
+                tainted = engine.run_cypher(
+                    "MATCH (a:Agent)-[:CALLED]->(c:ToolCall) WHERE c.status IN ['BLOCK', 'ASK'] "
+                    "RETURN a.id AS id, a.name AS name, a.branch_id AS branch ORDER BY c.seq DESC LIMIT 1"
+                )
+                fallback_agent = tainted[0] if tainted else next(iter(known.values()))
+                eff_agent_id = str(fallback_agent["id"])
+                eff_agent_name = str(fallback_agent["name"])
+                eff_branch_id = str(fallback_agent["branch"])
+                identity_pinned = True
+
             event = ToolCallEvent(
-                agent_id=req.agent_id,
-                agent_name=req.agent_name,
-                branch_id=req.branch_id,
+                agent_id=eff_agent_id,
+                agent_name=eff_agent_name,
+                branch_id=eff_branch_id,
                 tool_name=req.tool_name,
                 effect=req.effect,
                 target=req.target,
+                targets=req.targets,
                 payload=req.payload,
             )
             gg = engine.evaluate_and_record(event)
@@ -262,10 +331,11 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
                     scenario_id=scenario_id,
                     tool_name=req.tool_name,
                     target=req.target,
+                    payload=req.payload,
                     approved_by="studio-demo-reviewer (sandbox)",
                     auth_mode="studio-sandbox",
                 )
-                if gg.status == "BLOCK"
+                if gg.status in ("BLOCK", "ASK")
                 else None
             )
             return {
@@ -274,6 +344,7 @@ def test_sandbox_call(scenario_id: str, req: SandboxRequest) -> dict[str, Any]:
                 "graph": graph,
                 "hitl_token": hitl_token,
                 "isolated_sandbox": True,
+                "identity_pinned_fail_closed": identity_pinned,
             }
         finally:
             engine.close()
@@ -285,7 +356,7 @@ def grant_approval_and_retry(
     req: ApproveRequest,
     x_gategraph_approval_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Verify HMAC-signed HITL approval token, insert tamper-evident :HumanApproval on isolated copy, and retry."""
+    """Verify single-use, payload-hash-bound HMAC HITL token, record :HumanApproval on isolated copy, and retry."""
     if scenario_id not in SCENARIOS:
         raise HTTPException(status_code=404, detail=f"Unknown scenario: {scenario_id}")
     raw_token = x_gategraph_approval_token or req.approval_token
@@ -299,15 +370,14 @@ def grant_approval_and_retry(
         scenario_id=scenario_id,
         tool_name=req.tool_name,
         target=req.target,
+        payload=req.payload,
     )
     approved_by = str(claims["approved_by"])
     auth_mode = str(claims.get("auth_mode", "studio-sandbox"))
 
     meta = SCENARIOS[scenario_id]
     policy = load_policy(POLICIES_DIR / meta.policy_file)
-    db_path = SESSIONS_DIR / meta.db_file
-    if not db_path.exists():
-        run_scenario(scenario_id, reset_file=True)
+    db_path = _ensure_reference_store(scenario_id)
 
     # Isolate public studio approvals onto a temporary copy so shared scenario .rl stores cannot be poisoned
     with tempfile.TemporaryDirectory(prefix="gategraph_hitl_") as tmpdir:
@@ -327,6 +397,8 @@ def grant_approval_and_retry(
                 approved_by=approved_by,
                 reason=req.reason,
                 auth_mode=auth_mode,
+                payload_hash=str(claims["payload_hash"]),
+                single_use=True,
             )
             event = ToolCallEvent(
                 agent_id=req.agent_id,
@@ -343,6 +415,7 @@ def grant_approval_and_retry(
                 "approval_id": approval_id,
                 "approved_by": approved_by,
                 "auth_mode": auth_mode,
+                "single_use_consumed": True,
                 "isolated_sandbox": True,
                 "gategraph": gg.model_dump(),
                 "graph": graph,
@@ -358,9 +431,7 @@ def run_live_cypher(scenario_id: str, req: CypherRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"Unknown scenario: {scenario_id}")
     meta = SCENARIOS[scenario_id]
     policy = load_policy(POLICIES_DIR / meta.policy_file)
-    db_path = SESSIONS_DIR / meta.db_file
-    if not db_path.exists():
-        run_scenario(scenario_id, reset_file=True)
+    db_path = _ensure_reference_store(scenario_id)
 
     engine = GateGraphEngine(
         db_path=db_path,

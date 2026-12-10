@@ -174,7 +174,7 @@ def test_war_room_fastapi_endpoints() -> None:
     client = TestClient(app)
     assert client.get("/").status_code == 200
     sc = client.get("/api/scenarios").json()
-    assert len(sc["scenarios"]) == 3
+    assert len(sc["scenarios"]) == 4
 
     run_res = client.post("/api/scenarios/02_neurotaint_paraphrase/run")
     assert run_res.status_code == 200

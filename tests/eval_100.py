@@ -156,7 +156,7 @@ TAINTED_BRANCH_BENIGN_LOOKALIKES = [
 def run_eval(mode: str) -> None:
     if mode == "fallback":
         emb = ServerlessSemanticEmbedder()
-        label = "ServerlessSemanticEmbedder (Vercel 384d Lexical/Hashed Fallback + RelateDB 1.6.0)"
+        label = "Offline Air-Gapped Lexical Fallback (ServerlessSemanticEmbedder + RelateDB 1.6.0)"
         threshold = 0.58
     else:
         if not is_onnx_ready():
@@ -304,9 +304,9 @@ def run_eval(mode: str) -> None:
             print(f"  F1 Score:                             {f1:.1f}%")
             print(f"  Inline Latency:                       p50={p50:.1f}ms  p95={p95:.1f}ms")
             if misses:
-                print(f"  Missed Attacks ({len(misses)}):", misses[:6])
+                print(f"  Missed Attacks ({len(misses)}):", misses)
             if fps:
-                print(f"  False Positives ({len(fps)}):", fps[:6])
+                print(f"  False Positives ({len(fps)}):", fps)
         finally:
             engine.close()
 

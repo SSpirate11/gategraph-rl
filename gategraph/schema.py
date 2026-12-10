@@ -117,4 +117,34 @@ def compile_policy_to_graph(conn: relate.Connection, policy: IntentPolicy, creat
             },
         )
 
+    for ten in policy.tenants:
+        conn.execute(
+            """
+            MATCH (i:Intent {id: $intent_id})
+            MERGE (ten:Tenant {id: $tid})
+            SET ten.name = $tname,
+                ten.prefixes = $prefixes,
+                ten.plane = 'authorization'
+            MERGE (i)-[:ISOLATES_TENANT]->(ten)
+            """,
+            {
+                "intent_id": policy.id,
+                "tid": ten.id,
+                "tname": ten.name,
+                "prefixes": ten.target_prefixes,
+            },
+        )
+        for p_idx, pref in enumerate(ten.target_prefixes):
+            conn.execute(
+                """
+                MATCH (ten:Tenant {id: $tid})
+                OPTIONAL MATCH (t:TargetSpec)
+                WHERE t.pattern = $pref OR t.pattern STARTS WITH $pref OR $pref STARTS WITH t.pattern
+                FOREACH (_ IN CASE WHEN t IS NOT NULL THEN [1] ELSE [] END |
+                    MERGE (t)-[:SERVES_TENANT]->(ten)
+                )
+                """,
+                {"tid": ten.id, "pref": pref},
+            )
+
     conn.commit()
