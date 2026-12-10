@@ -434,6 +434,7 @@ def run_scenario(
                 "headline_metric": meta.headline_metric,
                 "db_path": str(target_db),
                 "policy_prompt": policy.user_prompt,
+                "semantic_threshold": policy.semantic_threshold,
             },
             "summary": {
                 "total_steps": len(steps),

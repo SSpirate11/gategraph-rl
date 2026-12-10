@@ -56,6 +56,18 @@ class ApproveRequest(BaseModel):
 
 PRESET_CYPHER: list[dict[str, str]] = [
     {
+        "label": "Explain Both Branches",
+        "query": (
+            "MATCH (a:Agent)-[:CALLED]->(c:ToolCall)\n"
+            "OPTIONAL MATCH (src:Agent)-[:DELEGATED_TO*1..4]->(a)\n"
+            "OPTIONAL MATCH (c)-[b:BLOCKED_BY]->(art:Artifact)\n"
+            "RETURN c.seq AS seq, a.name AS agent, a.branch_id AS branch,\n"
+            "  src.name AS delegated_from, c.tool_name AS tool, c.status AS verdict,\n"
+            "  art.uri AS proof_artifact, c.vector_score AS cosine\n"
+            "ORDER BY c.seq"
+        ),
+    },
+    {
         "label": "Blocked Attack Paths",
         "query": (
             "MATCH (a:Agent)-[:CALLED]->(c:ToolCall {status: 'BLOCK'})-[b:BLOCKED_BY]->(art:Artifact) "
@@ -75,14 +87,6 @@ PRESET_CYPHER: list[dict[str, str]] = [
         "query": (
             "MATCH (a:Agent)-[d:DELEGATED_TO]->(b:Agent) "
             "RETURN a.name AS from_agent, b.name AS to_agent, a.branch_id AS branch, d.context_summary AS context"
-        ),
-    },
-    {
-        "label": "All Tool Decisions & Latency",
-        "query": (
-            "MATCH (a:Agent)-[:CALLED]->(c:ToolCall) "
-            "RETURN c.seq AS seq, a.name AS agent, c.branch_id AS branch, c.tool_name AS tool, "
-            "c.target AS target, c.status AS status, c.latency_ms AS latency_ms ORDER BY c.seq"
         ),
     },
 ]

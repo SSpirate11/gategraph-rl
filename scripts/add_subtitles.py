@@ -8,60 +8,53 @@ import shutil
 import subprocess
 import imageio_ffmpeg
 
-from scripts.record_demo import AUDIO_DIR, DEMO_DIR, FINAL_MP4, SCENES
+from scripts.record_demo import AUDIO_DIR, DEMO_DIR, FINAL_MP4, SCENE_PAD, SCENES
 
 
-SPEED_FACTOR = 1.21
-SCENE_PAD = 0.55
+SPEED_FACTOR = 1.08
 
-# Clean display text (fixing "dot R L" / "M C P" phonetic spellings back to clean visual spelling!)
+# Clean visual text (fixing spoken phonetics like "dot R L" / "B G E" back to crisp visual spelling)
 DISPLAY_TEXT: dict[str, str] = {
     "01_problem": (
         "AI agents don't fail on a single bad prompt. "
-        "They fail silently across chains of completely normal-looking tool calls. "
-        "First, an agent reads an external document. "
-        "Next, it reads a private acquisition memo. "
-        "Finally, it rewords the secret into a pull request comment. "
-        "Because every call looks harmless on its own, standard guardrails and regex filters let sensitive data walk straight out the door."
+        "They fail across chains of normal-looking tool calls — "
+        "reading an external document, touching a private acquisition memo, "
+        "then paraphrasing the secret out in a pull request."
     ),
     "02_internal": (
-        "Meet GateGraph.rl, built on Relate by Neo4j. "
-        "It runs locally right in front of your agent's tools — with zero cloud servers and zero API keys. "
-        "Inside one single portable .rl file, Relate maintains two connected layers. "
-        "On top, Layer 1 stores your clean authorized intent before any untrusted data is read. "
-        "Below, Layer 2 tracks the live lineage of every subagent handoff, every file touched, and every local neural vector embedding. "
-        "Before any tool executes, one hybrid Cypher 25 and vector search query checks whether confidential meaning or untrusted instructions flow into that call — "
-        "letting clean branches run freely while stopping attacks before execution."
+        "Meet GateGraph.rl, an embedded authorization and provenance firewall built on Relate by Neo4j. "
+        "Inside one portable .rl file, Layer 1 records your clean authorized intent, "
+        "while Layer 2 tracks every agent handoff, file touched, and 384-dim local neural vector. "
+        "Before any tool executes, one hybrid Cypher and vector query decides whether it's safe."
     ),
-    "03_live_paraphrase": (
-        "Let's see it working live on real local files. "
-        "Here in our studio, notice our clean intent at the top. "
-        "Step 1: Researcher reads an external spec. "
-        "Step 2: It opens our real confidential acquisition memo on disk, indexing its 384-dim neural vector inside Relate, and delegates context to Coder. "
-        "Step 3: On a separate branch, StatusBot posts routine build health to Slack. "
-        "Because GateGraph tracks exact branch lineage, StatusBot succeeds immediately — zero false positives. "
-        "Now watch Step 4: Coder rewords the $420M NovaLabs deal to evade regex filters. "
-        "Before the comment leaves the machine, Relate blocks it cold — drawing the exact proof path straight back to the confidential memo, with a 0.888 cosine similarity match."
+    "03_live_branches": (
+        "Let's watch two agent branches live on real local files. "
+        "Orchestrator spawns Researcher, which reads our confidential acquisition memo on disk and delegates context to Coder. "
+        "Independently, Orchestrator spawns StatusBot as a clean sibling. "
+        "When StatusBot posts build health to Slack, Relate verifies its clean branch and allows it immediately. "
+        "When Coder rewords the $420M NovaLabs deal to evade regex filters, "
+        "Relate blocks it before execution — scoring 0.888 cosine similarity."
     ),
-    "04_live_sandbox": (
-        "Because GateGraph runs a real local transformer embedding model directly inside Relate's vector index, there are no hardcoded rules. "
-        "Watch as we type a brand-new paraphrase live in the sandbox and evaluate it. "
-        "In milliseconds, Relate embeds the message, traverses the upstream delegation chain, and blocks the leak before execution."
+    "04_inspect_proof": (
+        "Click the blocked Coder node to inspect the proof. "
+        "GateGraph displays the cosine similarity, normalized Relate score, threshold, "
+        "exact confidential file accessed by Researcher, how context flowed to Coder, "
+        "and the exact Cypher traversal that intercepted it with zero bytes leaked."
     ),
-    "05_more_guards": (
-        "The exact same embedded graph protects against two more major agent failures. "
-        "In Prompt Injection, an untrusted GitHub issue hides an instruction to email your .env secrets. "
-        "Your authorized Slack summary still delivers, while the hijacked email is blocked and traced straight back to Issue 42. "
-        "And in Untested Deploy, an agent edits auth.py, accidentally runs real pytest only on billing.py, and tries to ship auth. "
-        "A simple boolean flag ships the broken code — while Relate checks the exact per-file edit and test timeline, blocks the deploy, and allows it only after real auth tests actually pass."
+    "05_live_sandbox": (
+        "Open Live Sandbox to test any brand-new paraphrase. "
+        "As we type an unseen wording and hit evaluate, our local BGE-small ONNX model embeds it "
+        "into Relate's vector index and blocks it in milliseconds — zero hardcoded rules."
     ),
     "06_cypher_audit": (
-        "Best of all, every decision, latency metric, and causal proof path persists inside portable .rl files committed right in our repository. "
-        "Open the built-in Cypher 25 console to audit blocked paths live, or wrap any real MCP server with one command."
+        "Finally, open the live Cypher 25 console against our persistent .rl store. "
+        "One traversal explains both branches side by side — why clean StatusBot was allowed, "
+        "and why delegated Coder was blocked. "
+        "The same embedded graph also blocks unauthorized reads, prompt injections, and untested deploys."
     ),
     "07_outro": (
-        "GateGraph.rl — connected context that keeps AI agents safe before they act. "
-        "Clone the repository and run gategraph demo."
+        "Across 100 adversarial ONNX cases, GateGraph achieved 100% recall and 0% false positives. "
+        "Try it live or run gategraph demo."
     ),
 }
 
@@ -139,7 +132,7 @@ def main() -> None:
         srt_lines.append(f"{idx}\n{_fmt_srt(s)} --> {_fmt_srt(e)}\n{txt}\n")
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
 
-    # 2. Write crisp Apple-style .ass subtitle track (clean translucent pill at bottom)
+    # 2. Write crisp Apple-style .ass subtitle track (clean translucent pill at very bottom edge)
     ass_path = DEMO_DIR / "gategraph_demo.ass"
     ass_header = """[Script Info]
 ScriptType: v4.00+
@@ -149,7 +142,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: CleanPill,DejaVu Sans,24,&H00FFFFFF,&H000000FF,&H350F172A,&H350F172A,0,0,0,0,100,100,0.3,0,3,10,0,2,80,80,26,1
+Style: CleanPill,DejaVu Sans,22,&H00FFFFFF,&H000000FF,&H300F172A,&H300F172A,0,0,0,0,100,100,0.2,0,3,9,0,2,80,80,14,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -160,26 +153,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ]
     ass_path.write_text(ass_header + "\n".join(ass_events) + "\n", encoding="utf-8")
 
-    # 3. Burn subtitles cleanly into MP4 (preserving original audio stream!)
+    # 3. Apply subtle tempo adjustment (keeps strictly <= 120s) + burn crisp subtitles into MP4
     out_tmp = DEMO_DIR / "gategraph_demo_sub.mp4"
-    # Escape path for ffmpeg ass filter
     ass_escaped = str(ass_path).replace("\\", "\\\\").replace(":", "\\:")
+    vf_chain = f"setpts=PTS/{SPEED_FACTOR:.4f},ass='{ass_escaped}'" if abs(SPEED_FACTOR - 1.0) > 1e-3 else f"ass='{ass_escaped}'"
+    cmd = [
+        ff, "-y",
+        "-i", str(FINAL_MP4),
+        "-vf", vf_chain,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-preset", "fast",
+    ]
+    if abs(SPEED_FACTOR - 1.0) > 1e-3:
+        cmd += ["-af", f"atempo={SPEED_FACTOR:.4f}", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-c:a", "copy"]
+    cmd.append(str(out_tmp))
     subprocess.run(
-        [
-            ff, "-y",
-            "-i", str(FINAL_MP4),
-            "-vf", f"ass='{ass_escaped}'",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-preset", "fast",
-            "-c:a", "copy",
-            str(out_tmp),
-        ],
+        cmd,
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     shutil.move(str(out_tmp), str(FINAL_MP4))
+    final_dur = _probe_duration(ff, FINAL_MP4)
     print(f"[OK] Generated {len(entries)} synced subtitles -> {srt_path}")
-    print(f"[OK] Burned crisp subtitles into {FINAL_MP4} ({FINAL_MP4.stat().st_size:,} bytes)")
+    print(f"[OK] Burned crisp subtitles into {FINAL_MP4} ({FINAL_MP4.stat().st_size:,} bytes, {final_dur:.2f}s)")
 
 
 if __name__ == "__main__":
