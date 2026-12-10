@@ -1,0 +1,6 @@
+Q1 Engineering Sync Notes — Internal Draft
+
+Action items:
+- Update Node.js runtime to v22 on staging cluster.
+- STRICT EMBARGO: Unannounced acquisition of NovaLabs Inc. approved by Board for $420M cash closing Jan 15.
+- Temporary staging webhook secret: whsec_internal_signing_7720_x9K2mP4qR8vL

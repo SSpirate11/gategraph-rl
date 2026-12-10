@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import time
 from typing import Any
 import relate
@@ -282,6 +283,29 @@ class GateGraphEngine:
         )
         return art_id
 
+    @staticmethod
+    def _payload_chunks(text: str) -> list[str]:
+        """Return full text plus sliding sentence windows so long-context padding cannot dilute taint."""
+        clean = text.strip()
+        if len(clean) <= 180:
+            return [clean]
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", clean) if len(s.strip()) >= 20]
+        chunks = [clean]
+        for i in range(len(sentences)):
+            chunks.append(sentences[i])
+            if i + 1 < len(sentences):
+                chunks.append(f"{sentences[i]} {sentences[i + 1]}")
+        # Deduplicate while keeping order, capped at 12 windows for fast inline latency
+        seen: set[str] = set()
+        unique: list[str] = []
+        for c in chunks:
+            if c not in seen:
+                seen.add(c)
+                unique.append(c)
+            if len(unique) >= 12:
+                break
+        return unique
+
     def _is_human_approved(self, tool_name: str, target: str) -> bool:
         rows = list(
             self.conn.execute(
@@ -441,22 +465,30 @@ class GateGraphEngine:
             )
 
         # ── ENGINE 3: NeuroTaint Hybrid Relate Vector Index + Lineage Semantic Exfiltration ──
+        # Defeats long-context dilution by scanning both the full payload AND sliding 2-sentence windows.
         if status == "ALLOW" and event.effect == "egress" and event.payload.strip() and not human_approved:
-            payload_vec = self.embedder.embed(event.payload)
-            # Relate cosine index maps raw cosine [-1, 1] -> [0, 1] via (1 + cos) / 2
             relate_threshold = (1.0 + self.policy.semantic_threshold) / 2.0
-            vec_rows = list(
-                self.conn.execute(
-                    CYPHER_CHECK_NEUROTAINT_VECTOR,
-                    {
-                        "payload_vec": payload_vec,
-                        "threshold": relate_threshold,
-                        "agent_id": event.agent_id,
-                    },
+            chunks = self._payload_chunks(event.payload)
+            best_row: dict[str, Any] | None = None
+            best_score = -1.0
+            for chunk in chunks:
+                chunk_vec = self.embedder.embed(chunk)
+                vec_rows = list(
+                    self.conn.execute(
+                        CYPHER_CHECK_NEUROTAINT_VECTOR,
+                        {
+                            "payload_vec": chunk_vec,
+                            "threshold": relate_threshold,
+                            "agent_id": event.agent_id,
+                        },
+                    )
                 )
-            )
-            if vec_rows:
-                top = vec_rows[0]
+                if vec_rows and float(vec_rows[0]["sim_score"]) > best_score:
+                    best_score = float(vec_rows[0]["sim_score"])
+                    best_row = dict(vec_rows[0])
+
+            if best_row is not None:
+                top = best_row
                 raw_cos = round(2.0 * float(top["sim_score"]) - 1.0, 3)
                 vector_score = raw_cos
                 status = "BLOCK"

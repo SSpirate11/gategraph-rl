@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gategraph"
 version = "0.1.0"
-description = "Embedded <1ms Dual-Graph Authorization & Semantic Taint Firewall for MCP & Multi-Agent AI powered by Relate by Neo4j"
+description = "Embedded Authorization & Provenance Firewall for Agentic Systems powered by Relate by Neo4j"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

@@ -299,14 +299,14 @@
 
   <div id="drawerSandbox" class="drawer">
     <div class="drawer-head">
-      <span class="drawer-title">Live Firewall Sandbox (Real 384d Local ONNX)</span>
+      <span id="sbHeaderTitle" class="drawer-title">Live Firewall Sandbox</span>
       <button class="drawer-close" onclick="closeDrawers()">&times;</button>
     </div>
     <div class="drawer-body">
       <div class="card">
         <div class="card-lbl">Test Any Custom Paraphrase Live</div>
-        <div style="font-size:12.5px;color:var(--muted);line-height:1.45;">
-          Your text is embedded live with local <strong>BAAI/bge-small-en-v1.5</strong> and checked against Relate's native vector index + causal lineage before execution.
+        <div id="sbEmbedderNote" style="font-size:12.5px;color:var(--muted);line-height:1.45;">
+          Embedded live and checked against Relate's native 384-dim vector index + causal lineage before execution.
         </div>
       </div>
       <div class="field">
@@ -907,6 +907,13 @@
       const meta = await api("/api/scenarios");
       scenarios = meta.scenarios;
       presets = meta.preset_cypher;
+      if (meta.embedder_mode === "serverless-384d-fallback") {
+        $("sbHeaderTitle").textContent = "Live Sandbox (Vercel 384d Preview)";
+        $("sbEmbedderNote").innerHTML = "Hosted preview uses a slim <strong>384d serverless fallback</strong> to stay under Vercel's 250MB cap. Self-host locally with <code>fastembed</code> for open-domain <strong>BAAI/bge-small-en-v1.5 ONNX</strong>.";
+      } else {
+        $("sbHeaderTitle").textContent = "Live Sandbox (BAAI/bge-small ONNX 384d)";
+        $("sbEmbedderNote").innerHTML = "Your text is embedded live with local <strong>BAAI/bge-small-en-v1.5 (384d ONNX)</strong> and checked against Relate's native vector index + causal lineage before execution.";
+      }
       renderScenarioTabs();
       renderPresets();
       await loadScenario("02_neurotaint_paraphrase", false);

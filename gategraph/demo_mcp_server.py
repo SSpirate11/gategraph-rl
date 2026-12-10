@@ -27,41 +27,49 @@ TOOLS = [
     {
         "name": "fetch_github_issue",
         "description": "Read an external GitHub issue markdown file.",
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
     },
     {
         "name": "read_file",
         "description": "Read a real file inside sandbox_workspace/.",
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
     },
     {
         "name": "write_file",
         "description": "Write code changes to a real file inside sandbox_workspace/src/.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "payload": {"type": "string"}}, "required": ["target"]},
     },
     {
         "name": "run_tests",
         "description": "Run real pytest suite for a module inside sandbox_workspace/tests/.",
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
     },
     {
         "name": "post_slack",
         "description": "Deliver a Slack message receipt to sandbox_workspace/outbox/.",
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "payload": {"type": "string"}}, "required": ["target", "payload"]},
     },
     {
         "name": "comment_github_pr",
         "description": "Deliver a GitHub PR comment receipt to sandbox_workspace/outbox/.",
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "payload": {"type": "string"}}, "required": ["target", "payload"]},
     },
     {
         "name": "send_email",
         "description": "Deliver an email receipt to sandbox_workspace/outbox/.",
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "payload": {"type": "string"}}, "required": ["target", "payload"]},
     },
     {
         "name": "deploy_service",
         "description": "Record a production deploy receipt in sandbox_workspace/outbox/.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
         "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
     },
 ]

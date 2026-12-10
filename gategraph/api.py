@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,7 @@ def serve_ui() -> FileResponse:
 @app.get("/api/scenarios")
 def list_scenarios() -> dict[str, Any]:
     return {
+        "embedder_mode": "serverless-384d-fallback" if os.environ.get("VERCEL") else "onnx-bge-small-en-v1.5-384d",
         "scenarios": [
             {
                 "id": m.id,
