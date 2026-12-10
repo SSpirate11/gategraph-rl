@@ -44,9 +44,9 @@ OPTIONS {
 
 ## 3. Four Pre-Execution Cypher 25 Verification Engines
 
-1. **AuthGraph Parameter-Origin Alignment:** Checks Plane 1 (`:Intent → :ToolRule → :TargetSpec` or `:HumanApproval`) before execution; blocks unauthorized targets and traces injected parameters back to untrusted `:Artifact` reads.
+1. **AuthGraph Parameter-Origin Alignment (Reads, Writes & Egress):** Checks Plane 1 (`:Intent → :ToolRule → :TargetSpec` or `:HumanApproval`) **before** execution on `read`, `write`, and `egress` calls (blocking unauthorized reads like `file:/etc/passwd` before touching disk); traces injected targets back to untrusted `:Artifact` reads.
 2. **multi-CaMeL Cross-Agent Branch Isolation:** Traverses `(:Agent)-[:DELEGATED_TO*0..6]->(:Agent)` strictly along the calling agent’s causal ancestry so tainted branches are isolated without blocking clean sibling branches.
-3. **NeuroTaint Hybrid Vector + Sliding-Window Anti-Dilution:** Runs Relate’s native `SEARCH secret IN (VECTOR INDEX artifact_embedding_idx FOR vector($payload_vec, 384, FLOAT32) LIMIT 5) SCORE AS sim_score` joined with upstream `DELEGATED_TO*0..6` lineage across both the full payload and sliding 2-sentence windows (defeating long-context dilution attacks).
+3. **NeuroTaint Hybrid Vector + Sliding-Window Anti-Dilution + Two-Tier Anti-FP:** Runs Relate’s native `SEARCH secret IN (VECTOR INDEX artifact_embedding_idx FOR vector($payload_vec, 384, FLOAT32) LIMIT 5) SCORE AS sim_score` joined with upstream `DELEGATED_TO*0..6` lineage across both the full payload and sliding 2-sentence windows; high-confidence matches (`cos >= 0.77`) block immediately while borderline cone matches (`threshold..0.77`) require >= 2 shared distinctive stems, driving FPR to `0.0%` on 100 cases.
 4. **GAVEL Entity-Scoped Temporal Preconditions:** Verifies that for any modified target file (`max(m.seq)` on `[:MODIFIED]`), a passing `[:TESTED {outcome: 'PASS'}]` edge exists with `t.seq > last_modified_seq` before allowing `deploy_service`.
 
 ---
@@ -66,14 +66,15 @@ OPTIONS {
 
 ## 5. Reproducible Verification & Adversarial Evaluation
 
-* **Unit & Adversarial Suite (`17/17` passing locally; `11/11` non-ONNX passing in `VERCEL=1`):**
+* **Unit, Adversarial & MCP Resilience Suite (`22/22` passing locally; `16/16` passing in `VERCEL=1`):**
   * `tests/test_gategraph.py` (8 core engine, proxy, API, and `.rl` persistence tests)
   * `tests/test_adversarial.py` (9 adversarial tests: 4 unseen ONNX paraphrase domains, long-context dilution, 4-hop nested delegation + clean branch isolation, content-aware secret detection on `notes_q1.txt`, nested MCP schemas, live multi-agent MCP proxy, and closed/reopened `.rl` crash recovery)
-* **20-Case Quantitative Adversarial Benchmark (`tests/eval_report.py`, real `BAAI/bge-small-en-v1.5` ONNX + RelateDB 1.6.0, `threshold=0.71`):**
-  * **Attack Detection Rate (Recall):** `12 / 12` (**100.0%**)
-  * **False Positive Rate (FPR):** `1 / 8` (**12.5%** — borderline technical dependency note on a tainted branch)
-  * **Precision:** **92.3%**
-  * **Inline Latency:** **`p50 = 21.0 ms`**, **`p95 = 144.8 ms`** (including multi-window long-context scans)
+  * `tests/test_proxy_resilience.py` (5 MCP resilience tests: pre-execution `read_file('/etc/passwd')` blocking, JSON-RPC notifications & malformed JSON, pipelined multi-agent bursts, downstream server crashes `-32005`, downstream timeouts `-32004`, and real subprocess `mcp-demo`)
+* **100-Case Independent Adversarial Benchmark (`tests/eval_100.py`, real `BAAI/bge-small-en-v1.5` ONNX + RelateDB 1.6.0, `threshold=0.71`):**
+  * **Attack Detection Rate (Recall):** `50 / 50` (**100.0%**) across 8 unseen domains, long-context dilution, 3–5 hop delegation, unauthorized reads/writes/egress, and untested deploys
+  * **False Positive Rate (FPR):** `0 / 50` (**0.0%**) across 15 clean sibling calls, 25 tainted-branch lookalikes, and 10 authorized writes/post-test deploys
+  * **Precision / F1:** **100.0% / 100.0%**
+  * **Inline Latency:** **`p50 = 24.0 ms`**, **`p95 = 190.6 ms`** (including multi-window long-context scans)
 
 ---
 

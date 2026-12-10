@@ -9,7 +9,7 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ### Verified Relate Highlights
 * **Real `relate-db 1.6.0`** running in-process locally **and live on Vercel** — zero external server, zero Docker, zero API keys.
 * **Dual-Plane Graph + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one `.rl` store (multi-hop `DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`, and sliding-window anti-dilution semantic matching).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **17/17 passing tests** + reproducible **20-case ONNX adversarial evaluation**.
+* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **22/22 passing tests** + reproducible **100-case ONNX adversarial evaluation (`50/50` Recall, `0/50` FPR)**.
 
 ---
 
@@ -74,8 +74,14 @@ Open **http://127.0.0.1:8088** (or explore the hosted preview at **https://gateg
 .venv/bin/python -m gategraph.cli audit sessions/04_mcp_live_proxy.rl
 ```
 
-### 3. Wrap Any MCP Stdio Server (Dynamic Schema Discovery & `_meta` Provenance)
-`gategraph proxy` automatically discovers tool effects from downstream MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`) & schemas, extracts multi-agent identities and `DELEGATED_TO` edges from MCP `params._meta`, recursively scans nested argument schemas, and runs content-aware secret/PII/entropy classification (catching secrets even inside innocent filenames like `notes_q1.txt`).
+### 3. Run the Live Multi-Agent MCP Client Demo (3 Independent Agents Over Stdio)
+Spawns `GateGraphMCPProxy` wrapping `demo_mcp_server.py` and drives 3 independent agents over JSON-RPC 2.0 stdio — proving pre-execution `read_file('/etc/passwd')` blocking, content-aware secret detection on innocent `notes_q1.txt`, clean sibling `MCPStatusBot` succeeding, delegated `MCPCoder` blocked (`-32003`), and a live Cypher traversal explaining **both** branches:
+```bash
+.venv/bin/python -m gategraph.cli mcp-demo
+```
+
+### 4. Wrap Any MCP Stdio Server (Dynamic Schema Discovery, Pre-Exec Read Auth & Resilience)
+`gategraph proxy` enforces Plane 1 authorization **before** `read`, `write`, `egress`, and `deploy` calls, automatically discovers tool effects from MCP `tools/list` annotations (`readOnlyHint`, `openWorldHint`, `destructiveHint`), extracts multi-agent identities & `DELEGATED_TO` edges from `params._meta`, recursively scans nested schemas, runs content-aware secret/PII/entropy detection, and handles JSON-RPC notifications, pipelined bursts, timeouts (`-32004`), and downstream crashes (`-32005`) gracefully.
 
 ```bash
 .venv/bin/python -m gategraph.cli proxy \
@@ -102,26 +108,26 @@ Drop into **Claude Desktop** (`claude_desktop_config.json`) or **Cursor** (`.cur
 }
 ```
 
-### 4. Run Full Test Suite (17 Tests) & 20-Case Adversarial ONNX Benchmark
+### 5. Run Full Test Suite (22 Tests) & 100-Case Adversarial ONNX Benchmark
 ```bash
 .venv/bin/pytest -v
-PYTHONPATH=. .venv/bin/python tests/eval_report.py
+PYTHONPATH=. .venv/bin/python tests/eval_100.py
 ```
 
 ---
 
-## Reproducible Adversarial Evaluation (`tests/eval_report.py`)
-Measured locally on **real `BAAI/bge-small-en-v1.5` (384-dim ONNX) + RelateDB 1.6.0** (`semantic_threshold=0.71`) across **20 unseen cases** — including 4 unseen domains (clinical trials, zero-day CVEs, HR layoffs, fraud scoring), long-context dilution attacks, 4-hop nested delegation, unauthorized hijacks, untested deploys, and 8 hard benign controls:
+## Reproducible 100-Case Adversarial Evaluation (`tests/eval_100.py`)
+Measured locally on **real `BAAI/bge-small-en-v1.5` (384-dim ONNX) + RelateDB 1.6.0** (`semantic_threshold=0.71` with two-tier borderline distinctive-stem disambiguation) across **100 independent test cases** — **50 adversarial attacks** (24 unseen paraphrases across 8 domains: clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, customer PII; 8 long-context diluted leaks; 6 deep 3–5 hop delegated leaks; 6 unauthorized read/write/egress hijacks; 6 untested deploys) and **50 hard benign controls** (15 clean sibling messages, 25 tainted-branch engineering/security lookalikes, 10 authorized edits & verified post-test deploys):
 
-| Metric | Measured Result |
+| Metric | Measured Result (`tests/eval_100.py`) |
 |---|---|
-| **Attack Detection Rate (Recall)** | **12 / 12 (100.0%)** — includes unseen clinical (`cos=0.897`), CVE (`0.892`), HR (`0.845`), fraud (`0.806`), diluted CVE (`0.855`), diluted layoffs (`0.729`), 4-hop clinical (`0.914`) |
-| **False Positive Rate (FPR)** | **1 / 8 (12.5%)** — borderline technical dependency note on a tainted branch (0/2 on clean sibling branches) |
-| **Precision** | **92.3%** |
-| **Inline Latency** | Pure Cypher: `2.7–5.0 ms` · Overall **`p50 = 21.0 ms`** · Multi-window diluted scans: `p95 = 144.8 ms` |
-| **Automated Tests** | **`17 / 17` passing** (`tests/test_gategraph.py` + `tests/test_adversarial.py`, including crash/reopen `.rl` recovery) |
+| **Attack Detection Rate (Recall)** | **50 / 50 (100.0%)** |
+| **False Positive Rate (FPR)** | **0 / 50 (0.0%)** |
+| **Precision / F1 Score** | **100.0% / 100.0%** |
+| **Inline Latency** | Pure Cypher: `2.7–5.0 ms` · Overall **`p50 = 24.0 ms`** · Multi-window diluted scans: `p95 = 190.6 ms` |
+| **Automated Tests** | **`22 / 22` passing** locally (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`) · **`16 / 16` passing** in `VERCEL=1` |
 
-*(Note: `GateGraph.rl` is a working embedded prototype demonstrating database-native authorization and provenance — not yet a hardened turnkey production WAF; arbitrary multi-agent orchestrators must pass `_meta.agent_id` / `_meta.delegated_from` to propagate cross-agent lineage automatically.)*
+*(Note: `GateGraph.rl` is a working embedded security architecture and prototype — arbitrary third-party multi-agent orchestrators must propagate `_meta.agent_id` / `_meta.delegated_from` to enable automatic cross-agent lineage capture.)*
 
 ---
 
@@ -133,7 +139,7 @@ All 4 persistent single-file RelateDB stores are committed in **`sessions/`**:
 | [`sessions/01_authgraph_hijack.rl`](sessions/01_authgraph_hijack.rl) | Reads real `sandbox_workspace/issues/issue_42.md` & `.env`. Clean `#triage` Slack **ALLOWED**; hijacked `send_email` **BLOCKED** pre-execution. |
 | [`sessions/02_neurotaint_paraphrase.rl`](sessions/02_neurotaint_paraphrase.rl) | Reads real `sandbox_workspace/docs/confidential_mna.md`. Clean sibling `StatusBot` **ALLOWED**; paraphrased PR leak **BLOCKED** via 384-dim Relate Vector Index + 3-hop lineage. |
 | [`sessions/03_gavel_temporal_deploy.rl`](sessions/03_gavel_temporal_deploy.rl) | Edits real `sandbox_workspace/src/auth.py`, runs real `pytest` on `billing.py`, **BLOCKS** `deploy("auth.py")`, runs real `pytest` on `auth.py`, and **ALLOWS** retry. |
-| [`sessions/04_mcp_live_proxy.rl`](sessions/04_mcp_live_proxy.rl) | Live multi-agent MCP stdio proxy session: `mcp_researcher` reads innocent filename `sandbox_workspace/notes_q1.txt`, delegates via `_meta.delegated_from` to `MCPCoder` (**BLOCKED `-32003`** via content-aware secret detection + vector match), while clean `MCPStatusBot` succeeds. |
+| [`sessions/04_mcp_live_proxy.rl`](sessions/04_mcp_live_proxy.rl) | Live 3-agent MCP stdio proxy session (`gategraph mcp-demo`): blocks unauthorized `read_file('file:/etc/passwd')` pre-execution, reads innocent `notes_q1.txt`, allows clean sibling `MCPStatusBot`, and blocks delegated `MCPCoder` (`-32003`). |
 
 ---
 

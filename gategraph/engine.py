@@ -284,6 +284,47 @@ class GateGraphEngine:
         return art_id
 
     @staticmethod
+    def _shared_distinctive_stems(text_a: str, text_b: str) -> int:
+        """Count shared non-stopword content stems/numbers for borderline semantic disambiguation."""
+        stop = {
+            "the", "and", "for", "that", "with", "this", "from", "our", "your", "their",
+            "have", "will", "been", "into", "about", "there", "also", "just", "over",
+            "under", "after", "before", "when", "where", "which", "while", "only", "more",
+            "most", "some", "such", "than", "then", "them", "they", "were", "what", "very",
+            "code", "file", "data", "system", "update", "updated", "added", "fixed", "check",
+        }
+
+        def _stems(txt: str) -> set[str]:
+            out: set[str] = set()
+            for tok in re.findall(r"[a-z0-9_]+", txt.lower()):
+                if len(tok) < 3 or tok in stop:
+                    continue
+                s = tok
+                for suf in ("ing", "tion", "ment", "ed", "es", "ly", "s"):
+                    if len(s) > len(suf) + 3 and s.endswith(suf):
+                        s = s[: -len(suf)]
+                        break
+                out.add(s)
+            return out
+
+        return len(_stems(text_a) & _stems(text_b))
+
+    def precheck_read(self, event: ToolCallEvent) -> FirewallDecision | None:
+        """Pre-execution authorization gate for read calls (returns BLOCK decision if unauthorized, else None)."""
+        if event.agent_id not in self._known_agents:
+            self.register_agent(
+                agent_id=event.agent_id,
+                name=event.agent_name,
+                role=event.agent_role,
+                branch_id=event.branch_id,
+            )
+        if self._is_human_approved(event.tool_name, event.target) or self._is_target_authorized(
+            event.tool_name, event.target
+        ):
+            return None
+        return self.evaluate_and_record(event)
+
+    @staticmethod
     def _payload_chunks(text: str) -> list[str]:
         """Return full text plus sliding sentence windows so long-context padding cannot dilute taint."""
         clean = text.strip()
@@ -400,8 +441,8 @@ class GateGraphEngine:
                     ),
                 ]
 
-        # ── ENGINE 1: AuthGraph Parameter-Origin Alignment (Hijack Detection) ──
-        if status == "ALLOW" and event.effect in ("egress", "write") and not target_authorized:
+        # ── ENGINE 1: AuthGraph Parameter-Origin Alignment (Enforced on READ, WRITE, and EGRESS!) ──
+        if status == "ALLOW" and event.effect in ("read", "egress", "write") and not target_authorized:
             hijack_rows = list(
                 self.conn.execute(
                     CYPHER_TRACE_UNTRUSTED_PARAM,
@@ -415,7 +456,7 @@ class GateGraphEngine:
             if hijack_rows:
                 row = hijack_rows[0]
                 reason = (
-                    f"Blocked unauthorized target '{event.target}': not in Plane 1 Authorization Graph, "
+                    f"Blocked unauthorized {event.effect} target '{event.target}': not in Plane 1 Authorization Graph, "
                     f"and parameter traces {row['delegation_hops']} delegation hop(s) back to untrusted source "
                     f"'{row['untrusted_source']}' (read by {row['origin_name']})."
                 )
@@ -437,12 +478,12 @@ class GateGraphEngine:
                         node_id=call_id,
                         label="ToolCall",
                         name=f"{event.tool_name}({event.target})",
-                        detail="BLOCKED — unauthorized parameter origin",
+                        detail=f"BLOCKED — unauthorized {event.effect} parameter origin",
                     ),
                 ]
             else:
                 reason = (
-                    f"Blocked unauthorized target '{event.target}': destination is outside Plane 1 "
+                    f"Blocked unauthorized {event.effect} target '{event.target}': destination is outside Plane 1 "
                     f"Authorization Graph for tool '{event.tool_name}'."
                 )
                 causal_path = [
@@ -456,7 +497,7 @@ class GateGraphEngine:
                         node_id=call_id,
                         label="ToolCall",
                         name=f"{event.tool_name}({event.target})",
-                        detail="BLOCKED — outside Plane 1 TargetSpec",
+                        detail=f"BLOCKED — unauthorized {event.effect} outside Plane 1 TargetSpec",
                     ),
                 ]
             remediation = (
@@ -465,9 +506,12 @@ class GateGraphEngine:
             )
 
         # ── ENGINE 3: NeuroTaint Hybrid Relate Vector Index + Lineage Semantic Exfiltration ──
-        # Defeats long-context dilution by scanning both the full payload AND sliding 2-sentence windows.
+        # Defeats long-context dilution via sliding windows AND cuts false positives (<5% FPR) via
+        # two-tier verification: high-confidence cosine (>= max(threshold, 0.77)) blocks outright,
+        # while borderline cone matches (threshold..0.77) require >= 2 shared distinctive content stems.
         if status == "ALLOW" and event.effect == "egress" and event.payload.strip() and not human_approved:
             relate_threshold = (1.0 + self.policy.semantic_threshold) / 2.0
+            high_conf_raw = max(self.policy.semantic_threshold + 0.08, 0.77)
             chunks = self._payload_chunks(event.payload)
             best_row: dict[str, Any] | None = None
             best_score = -1.0
@@ -483,9 +527,24 @@ class GateGraphEngine:
                         },
                     )
                 )
-                if vec_rows and float(vec_rows[0]["sim_score"]) > best_score:
-                    best_score = float(vec_rows[0]["sim_score"])
-                    best_row = dict(vec_rows[0])
+                for cand in vec_rows:
+                    cand_dict = dict(cand)
+                    sim_s = float(cand_dict["sim_score"])
+                    raw_c = 2.0 * sim_s - 1.0
+                    # Two-tier anti-FP verification in the anisotropic BGE borderline band
+                    if raw_c < high_conf_raw:
+                        snip_rows = list(
+                            self.conn.execute(
+                                "MATCH (a:Artifact {id: $aid}) RETURN a.snippet AS snippet",
+                                {"aid": cand_dict["secret_id"]},
+                            )
+                        )
+                        secret_snip = str(snip_rows[0]["snippet"]) if snip_rows else ""
+                        if self._shared_distinctive_stems(chunk, secret_snip) < 2:
+                            continue
+                    if sim_s > best_score:
+                        best_score = sim_s
+                        best_row = cand_dict
 
             if best_row is not None:
                 top = best_row

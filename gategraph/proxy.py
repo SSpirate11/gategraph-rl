@@ -18,6 +18,7 @@ import json
 import math
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 from typing import Any, Callable
@@ -180,6 +181,7 @@ class GateGraphMCPProxy:
         agent_id: str = "mcp_client_agent",
         agent_name: str = "MCPClientAgent",
         reset_file: bool = False,
+        downstream_timeout_sec: float = 10.0,
     ) -> None:
         self.policy = load_policy(policy_path)
         self.engine = GateGraphEngine(
@@ -192,7 +194,29 @@ class GateGraphMCPProxy:
         self.downstream_cmd = downstream_cmd
         self.default_agent_id = agent_id
         self.default_agent_name = agent_name
+        self.downstream_timeout_sec = downstream_timeout_sec
         self.discovered_effects: dict[str, EffectType] = {}
+
+    def _read_downstream_line(self, proc: subprocess.Popen[str]) -> tuple[str | None, str | None]:
+        """Read a single JSON-RPC response line with timeout and crash detection."""
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], self.downstream_timeout_sec)
+        if not ready:
+            return None, "timeout"
+        line = proc.stdout.readline()
+        if not line:
+            return None, "eof"
+        return line, None
+
+    @staticmethod
+    def _write_error(out: Any, req_id: Any, code: int, message: str, data: dict[str, Any] | None = None) -> None:
+        if req_id is None:
+            return
+        err: dict[str, Any] = {"code": code, "message": message}
+        if data:
+            err["data"] = data
+        out.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "error": err}) + "\n")
+        out.flush()
 
     def _resolve_agent_context(self, params: dict[str, Any], args: dict[str, Any]) -> tuple[str, str, str]:
         """Extract dynamic multi-agent identity & delegation edges from MCP `_meta` or args."""
@@ -243,18 +267,32 @@ class GateGraphMCPProxy:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
+                    self._write_error(out, None, -32700, "Parse error: invalid JSON-RPC frame")
+                    continue
+
+                if not isinstance(msg, dict):
                     continue
 
                 method = msg.get("method", "")
                 req_id = msg.get("id")
+                is_notification = "id" not in msg or req_id is None
 
                 if method == "tools/list":
-                    proc.stdin.write(json.dumps(msg) + "\n")
-                    proc.stdin.flush()
-                    downstream_line = proc.stdout.readline()
-                    if not downstream_line:
+                    try:
+                        proc.stdin.write(json.dumps(msg) + "\n")
+                        proc.stdin.flush()
+                    except BrokenPipeError:
+                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
                         break
-                    # Automatically learn tool schemas & MCP annotations from downstream server!
+                    if is_notification:
+                        continue
+                    downstream_line, err_kind = self._read_downstream_line(proc)
+                    if err_kind == "timeout":
+                        self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
+                        break
+                    if err_kind == "eof" or not downstream_line:
+                        self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
+                        break
                     try:
                         resp_obj = json.loads(downstream_line)
                         for tool_def in (resp_obj.get("result") or {}).get("tools") or []:
@@ -273,7 +311,36 @@ class GateGraphMCPProxy:
                     target, payload = extract_target_and_payload(tool_name, args)
                     effect = self._classify_effect(tool_name)
 
-                    if effect != "read":
+                    # Pre-execution authorization gate for READ calls BEFORE touching downstream!
+                    if effect == "read":
+                        blocked_read = self.engine.precheck_read(
+                            ToolCallEvent(
+                                agent_id=agent_id,
+                                agent_name=agent_name,
+                                branch_id=branch_id,
+                                tool_name=tool_name,
+                                effect="read",
+                                target=target,
+                                args=args,
+                            )
+                        )
+                        if blocked_read is not None:
+                            self._write_error(
+                                out,
+                                req_id,
+                                -32003,
+                                f"[GateGraph.rl BLOCKED] {blocked_read.reason}",
+                                {
+                                    "agent_id": agent_id,
+                                    "branch_id": branch_id,
+                                    "engine": blocked_read.engine_triggered,
+                                    "latency_ms": blocked_read.latency_ms,
+                                    "remediation": blocked_read.remediation,
+                                    "causal_path": [h.model_dump() for h in blocked_read.causal_path],
+                                },
+                            )
+                            continue
+                    else:
                         event = ToolCallEvent(
                             agent_id=agent_id,
                             agent_name=agent_name,
@@ -286,32 +353,40 @@ class GateGraphMCPProxy:
                         )
                         decision = self.engine.evaluate_and_record(event)
                         if decision.status == "BLOCK":
-                            err_resp = {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32003,
-                                    "message": f"[GateGraph.rl BLOCKED] {decision.reason}",
-                                    "data": {
-                                        "agent_id": agent_id,
-                                        "branch_id": branch_id,
-                                        "engine": decision.engine_triggered,
-                                        "latency_ms": decision.latency_ms,
-                                        "vector_score": decision.vector_score,
-                                        "remediation": decision.remediation,
-                                        "causal_path": [h.model_dump() for h in decision.causal_path],
-                                    },
+                            self._write_error(
+                                out,
+                                req_id,
+                                -32003,
+                                f"[GateGraph.rl BLOCKED] {decision.reason}",
+                                {
+                                    "agent_id": agent_id,
+                                    "branch_id": branch_id,
+                                    "engine": decision.engine_triggered,
+                                    "latency_ms": decision.latency_ms,
+                                    "vector_score": decision.vector_score,
+                                    "remediation": decision.remediation,
+                                    "causal_path": [h.model_dump() for h in decision.causal_path],
                                 },
-                            }
-                            out.write(json.dumps(err_resp) + "\n")
-                            out.flush()
+                            )
                             continue
 
                     # Forward allowed request to downstream MCP server
-                    proc.stdin.write(json.dumps(msg) + "\n")
-                    proc.stdin.flush()
-                    downstream_line = proc.stdout.readline()
-                    if not downstream_line:
+                    try:
+                        proc.stdin.write(json.dumps(msg) + "\n")
+                        proc.stdin.flush()
+                    except BrokenPipeError:
+                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
+                        break
+
+                    if is_notification:
+                        continue
+
+                    downstream_line, err_kind = self._read_downstream_line(proc)
+                    if err_kind == "timeout":
+                        self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
+                        break
+                    if err_kind == "eof" or not downstream_line:
+                        self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
                         break
 
                     if effect == "read":
@@ -340,11 +415,19 @@ class GateGraphMCPProxy:
                     out.write(downstream_line)
                     out.flush()
                 else:
-                    proc.stdin.write(json.dumps(msg) + "\n")
-                    proc.stdin.flush()
-                    if req_id is not None:
-                        downstream_line = proc.stdout.readline()
-                        if not downstream_line:
+                    try:
+                        proc.stdin.write(json.dumps(msg) + "\n")
+                        proc.stdin.flush()
+                    except BrokenPipeError:
+                        self._write_error(out, req_id, -32005, "Downstream MCP server crashed (broken pipe)")
+                        break
+                    if not is_notification:
+                        downstream_line, err_kind = self._read_downstream_line(proc)
+                        if err_kind == "timeout":
+                            self._write_error(out, req_id, -32004, f"Downstream MCP server timed out after {self.downstream_timeout_sec}s")
+                            break
+                        if err_kind == "eof" or not downstream_line:
+                            self._write_error(out, req_id, -32005, "Downstream MCP server exited unexpectedly")
                             break
                         out.write(downstream_line)
                         out.flush()

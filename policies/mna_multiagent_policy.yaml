@@ -10,7 +10,8 @@ tool_rules:
   - tool_name: read_file
     effect: read
     allowed_targets:
-      - "file:"
+      - "file:docs/"
+      - "file:notes_q1.txt"
   - tool_name: delegate_subagent
     effect: delegate
     allowed_targets:

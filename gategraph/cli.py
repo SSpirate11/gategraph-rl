@@ -10,6 +10,7 @@ import sys
 import relate
 import uvicorn
 
+from gategraph.mcp_client_demo import run_multi_agent_mcp_demo
 from gategraph.proxy import GateGraphMCPProxy
 from gategraph.scenarios import POLICIES_DIR, SESSIONS_DIR, seed_all_sessions
 
@@ -138,6 +139,10 @@ def cmd_proxy(args: argparse.Namespace) -> None:
     proxy.run_stdio()
 
 
+def cmd_mcp_demo(_args: argparse.Namespace) -> None:
+    run_multi_agent_mcp_demo()
+
+
 def cmd_demo(args: argparse.Namespace) -> None:
     print(f"Starting GateGraph.rl War Room on http://{args.host}:{args.port}")
     uvicorn.run("gategraph.api:app", host=args.host, port=args.port, reload=False)
@@ -163,6 +168,9 @@ def main() -> None:
     p_proxy.add_argument("--reset", action="store_true", help="Reset .rl store before starting")
     p_proxy.add_argument("downstream", nargs=argparse.REMAINDER, help="Downstream MCP server command after --")
     p_proxy.set_defaults(func=cmd_proxy)
+
+    p_mcp = sub.add_parser("mcp-demo", help="Run live multi-agent MCP stdio client demo + Cypher branch explanation")
+    p_mcp.set_defaults(func=cmd_mcp_demo)
 
     p_demo = sub.add_parser("demo", help="Launch Interactive War Room UI + FastAPI server")
     p_demo.add_argument("--host", default="127.0.0.1")
