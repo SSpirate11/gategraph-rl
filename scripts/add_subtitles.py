@@ -1,4 +1,4 @@
-"""Generate time-synced SRT + Apple-style ASS subtitles and burn into demo/gategraph_demo.mp4."""
+"""Generate frame-locked SRT + Apple-style ASS subtitles from exact per-scene MP4 durations and burn into MP4."""
 
 from __future__ import annotations
 
@@ -8,50 +8,54 @@ import shutil
 import subprocess
 import imageio_ffmpeg
 
-from scripts.record_demo import AUDIO_DIR, DEMO_DIR, FINAL_MP4, SCENE_PAD, SCENES
+from scripts.record_demo import AUDIO_DIR, CLIPS_DIR, DEMO_DIR, FINAL_MP4, SCENES
 
-
-SPEED_FACTOR = 1.00
 
 DISPLAY_TEXT: dict[str, str] = {
     "01_hook": (
-        "In 2025, agents leaked private data because a document told them to. "
-        "Each tool call looked normal. The danger was in how they connected. "
-        "GateGraph.rl checks those connections before any call runs."
+        "In 2025, AI agents leaked private data and wiped production systems because a document told them to. "
+        "Every individual tool call looked normal. The real danger was in how those calls connected. "
+        "GateGraph.rl checks those connections before any tool call runs."
     ),
     "02_one_file": (
-        "It's one Relate file per session, running inside the proxy. "
-        "No server, no Docker, no API keys."
+        "It runs as a single Relate database file per session, embedded right inside the proxy. "
+        "No external server, no Docker containers, and no API keys required."
     ),
     "03_paraphrase_branches": (
-        "The Coder never read the memo; it was handed the context. "
-        "It rewrote the secret in new words. "
-        "GateGraph.rl follows the handoff through the Relate graph and matches meaning with a real neural model running locally. "
-        "The unrelated status bot isn't touched."
+        "Watch two branches run on real local files. "
+        "Researcher reads a confidential acquisition memo and delegates context to Coder. "
+        "Meanwhile, an independent StatusBot posts routine build health to Slack, and Relate allows it immediately. "
+        "When Coder rewords the secret in completely new language to dodge regex filters, "
+        "GateGraph traces the handoff through the Relate graph and blocks it before execution using a real neural model running locally."
     ),
     "04_url_leak": (
-        "Leaks don't only go out through send. "
-        "This one hides in a web fetch's query string. "
-        "Most guards treat fetches as harmless reads, but GateGraph catches it before the request leaves."
+        "Leaks don't only leave through send tools. "
+        "Here, an agent hides the secret inside a web fetch query string. "
+        "Most guards treat fetches as harmless reads, but GateGraph inspects URL parameters and blocks it before the request ever leaves."
     ),
     "05_deploy_gate": (
-        "Not every failure is a leak. "
-        "The Relate graph knows auth.py changed after its last passing test, so the deploy waits. "
-        "Test the actual file on disk, and it goes through."
+        "Not every agent failure is a data leak. "
+        "Here, an agent edits auth.py, tests only billing.py, and tries to ship. "
+        "The Relate graph hashes the actual file on disk, sees auth.py changed after its last passing test, and holds the deploy. "
+        "Once auth.py passes tests, the deploy goes through."
     ),
-    "06_single_use_approval": (
-        "Humans can approve a blocked action, but an approval covers one exact payload, once. "
-        "Replaying the token or changing the payload returns 403."
+    "06_claude_code_hook": (
+        "It also drops straight into Claude Code as a PreToolUse hook. "
+        "Safe workspace calls pass through untouched so Claude's own prompts still work, "
+        "while workspace escapes, wipers, and untested Bash deploys are denied before execution."
     ),
-    "07_cypher_audit": (
-        "Every decision is stored as a path inside one Relate file you can query with Cypher. "
-        "It's an audit trail you can commit straight to Git."
+    "07_single_use_approval": (
+        "Humans can step in to approve a blocked action, but every approval is bound to one exact payload hash, once. "
+        "Replaying the token or modifying a single character returns 403."
     ),
-    "08_redteam_honest": (
-        "We red-teamed it ourselves. "
-        "The bypass tests, real incident replays, and known limits are all right in the repo."
+    "08_cypher_audit": (
+        "Every decision, edge, and proof artifact lives inside one Relate file you can query with Cypher — "
+        "an audit trail you can commit straight to Git."
     ),
-    "09_outro": "Clone it and it runs in ten seconds.",
+    "09_redteam_and_outro": (
+        "We red-teamed it in public — all 51 tests, real incident replays, and known limits are right in the repo. "
+        "Clone GateGraph.rl and run it in ten seconds."
+    ),
 }
 
 
@@ -102,28 +106,29 @@ def _fmt_ass(sec: float) -> str:
 def main() -> None:
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     entries: list[tuple[float, float, str]] = []
-    cursor_orig = 0.0
+    cursor = 0.0
 
     for key, _ in SCENES:
+        clip_mp4 = CLIPS_DIR / f"{key}.mp4"
         mp3 = AUDIO_DIR / f"{key}.mp3"
-        scene_dur = _probe_duration(ff, mp3)
+        clip_dur = _probe_duration(ff, clip_mp4)
+        speech_dur = min(_probe_duration(ff, mp3), clip_dur)
         chunks = _chunk_text(DISPLAY_TEXT[key], max_chars=74)
         weights = [max(len(c), 12) for c in chunks]
         total_w = sum(weights)
 
-        t = cursor_orig
+        t = cursor
         for chunk, w in zip(chunks, weights):
-            c_dur = scene_dur * (w / total_w)
-            start = t / SPEED_FACTOR
-            end = (t + c_dur) / SPEED_FACTOR
-            entries.append((start, end, chunk))
+            c_dur = speech_dur * (w / total_w)
+            entries.append((t, t + c_dur, chunk))
             t += c_dur
-        cursor_orig += scene_dur + SCENE_PAD
+        cursor += clip_dur
 
     srt_path = DEMO_DIR / "gategraph_demo.srt"
-    srt_lines = []
-    for idx, (s, e, txt) in enumerate(entries, start=1):
-        srt_lines.append(f"{idx}\n{_fmt_srt(s)} --> {_fmt_srt(e)}\n{txt}\n")
+    srt_lines = [
+        f"{idx}\n{_fmt_srt(s)} --> {_fmt_srt(e)}\n{txt}\n"
+        for idx, (s, e, txt) in enumerate(entries, start=1)
+    ]
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
 
     ass_path = DEMO_DIR / "gategraph_demo.ass"
@@ -148,23 +153,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     out_tmp = DEMO_DIR / "gategraph_demo_sub.mp4"
     ass_escaped = str(ass_path).replace("\\", "\\\\").replace(":", "\\:")
-    vf_chain = f"setpts=PTS/{SPEED_FACTOR:.4f},ass='{ass_escaped}'" if abs(SPEED_FACTOR - 1.0) > 1e-3 else f"ass='{ass_escaped}'"
-    cmd = [
-        ff, "-y",
-        "-i", str(FINAL_MP4),
-        "-vf", vf_chain,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-preset", "fast",
-    ]
-    if abs(SPEED_FACTOR - 1.0) > 1e-3:
-        cmd += ["-af", f"atempo={SPEED_FACTOR:.4f}", "-c:a", "aac", "-b:a", "192k"]
-    else:
-        cmd += ["-c:a", "copy"]
-    cmd.append(str(out_tmp))
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        [
+            ff, "-y",
+            "-i", str(FINAL_MP4),
+            "-vf", f"ass='{ass_escaped}'",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-preset", "fast",
+            "-c:a", "copy",
+            str(out_tmp),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     shutil.move(str(out_tmp), str(FINAL_MP4))
     final_dur = _probe_duration(ff, FINAL_MP4)
-    print(f"[OK] Generated {len(entries)} synced subtitles -> {srt_path}")
-    print(f"[OK] Burned crisp subtitles into {FINAL_MP4} ({FINAL_MP4.stat().st_size:,} bytes, {final_dur:.2f}s)")
+    print(f"[OK] Generated {len(entries)} frame-locked subtitles -> {srt_path}")
+    print(f"[OK] Burned subtitles into {FINAL_MP4} ({FINAL_MP4.stat().st_size:,} bytes, {final_dur:.2f}s)")
 
 
 if __name__ == "__main__":
