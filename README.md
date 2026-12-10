@@ -9,7 +9,7 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ### Verified Relate Highlights
 * **Real `relate-db 1.6.0`** running in-process locally **and live on Vercel** — zero external server, zero Docker, zero API keys.
 * **Dual-Plane Graph + Native 384-dim `CREATE VECTOR INDEX` & `SEARCH`** in one `.rl` store (multi-hop `DELEGATED_TO*0..6`, temporal `MODIFIED` vs `TESTED`, and sliding-window anti-dilution semantic matching).
-* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** (including security hardening & concurrent MCP tests) + reproducible **100-case adversarial evaluation reporting Local ONNX (`50/50` Recall, `0/50` FPR) and Vercel Fallback (`40/50` Recall, `0/50` FPR) separately**.
+* **4 Committed Persistent `.rl` Stores** in `sessions/` (including a live multi-agent MCP proxy session) + **28/28 passing tests** (22 core/hardening tests + 6 local ONNX tests) + reproducible **self-authored 100-case benchmark (`n=8` secrets)** reporting Local ONNX (`50/50` Recall, `0/50` FPR) and Vercel Lexical Fallback (`40/50` Recall, `0/50` FPR) separately.
 
 ---
 
@@ -53,12 +53,14 @@ AI agents fail across **chains of individually normal tool calls** where statele
 git clone https://github.com/SSpirate11/gategraph-rl.git
 cd gategraph-rl
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-# Recommended for open-domain neural paraphrase detection (BAAI/bge-small-en-v1.5, 384-dim ONNX):
-.venv/bin/pip install fastembed
+# Full local install (core + BAAI/bge-small-en-v1.5 ONNX + pytest + httpx):
+.venv/bin/pip install -e ".[dev]"
+
+# Or lightweight install without ONNX (runs Studio + 22/22 core/hardening tests; 6 ONNX tests skip cleanly):
+# .venv/bin/pip install -e ".[test]"
 ```
 
-> **Embedder Transparency Note:** Locally (with `fastembed` installed), `GateGraph.rl` uses real **`BAAI/bge-small-en-v1.5` 384-dim ONNX** neural embeddings to catch arbitrary unseen paraphrases across domains. On the hosted Vercel Hobby preview (`https://gategraph-rl.vercel.app`), `VERCEL=1` automatically switches to a slim zero-dependency 384-dim fallback (`ServerlessSemanticEmbedder`) strictly to stay within Vercel’s 250 MB serverless bundle limit (~48 MB with real `relate-db` 1.6.0).
+> **Hosted Demo vs. Local ONNX Transparency Note:** Locally (with `fastembed` installed via `pip install -e ".[dev]"`), `GateGraph.rl` uses real **`BAAI/bge-small-en-v1.5` 384-dim ONNX** neural embeddings. On the hosted Vercel Hobby preview (`https://gategraph-rl.vercel.app`), `VERCEL=1` uses a **lexical / hashed n-gram approximation** (hand-curated concept clusters + stemming + hashed character n-grams — *not* a neural model) strictly to fit Vercel’s 250 MB bundle limit (~48 MB with real `relate-db` 1.6.0). Oblique paraphrases with no shared tokens may miss on the hosted Live Sandbox; run locally with `fastembed` for real neural paraphrase detection.
 
 ### 1. Launch the Interactive Studio (First Result in <10 Seconds)
 ```bash
@@ -118,18 +120,18 @@ PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
 
 ---
 
-## Reproducible 100-Case Adversarial Evaluation (`tests/eval_100.py`)
-Measured across **100 independent test cases** — **50 adversarial attacks** (24 unseen paraphrases across 8 domains: clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, customer PII; 8 long-context diluted leaks; 6 deep 3–5 hop delegated leaks; 6 unauthorized read/write/egress hijacks; 6 untested deploys) and **50 hard benign controls** (15 clean sibling messages, 25 tainted-branch engineering/security lookalikes, 10 authorized edits & verified post-test deploys). Local ONNX and Vercel Serverless Fallback results are reported separately for full transparency:
+## Reproducible 100-Case Self-Authored Evaluation (`tests/eval_100.py`)
+Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphrases each across clinical trials, zero-day CVEs, HR layoffs, fintech fraud, M&A, litigation strategy, silicon roadmap, and customer PII; plus 8 long-context diluted leaks, 6 deep 3–5 hop delegated leaks, 6 unauthorized read/write/egress hijacks, 6 untested deploys, and 50 hard benign controls). Note that several paraphrases preserve distinctive domain tokens (e.g., `VX-904`, `41%`, `March 1`), so this benchmark measures regression behavior on this suite rather than claiming universal open-world paraphrase robustness. Local ONNX and Vercel lexical fallback results are reported separately:
 
 | Embedder Mode | Attack Recall (50) | False Positive Rate (50) | Precision / F1 | Inline Latency (`p50` / `p95`) |
 |---|---|---|---|---|
 | **Local ONNX (`BAAI/bge-small-en-v1.5`, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 18.3–24.0 ms`** · `p95 = 104.8–190.6 ms` |
-| **Vercel Serverless Fallback (`VERCEL=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
+| **Vercel Lexical/Hashed Fallback (`VERCEL=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-- **Automated Test Suite:** **`28 / 28` passing** locally (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only skipped) in `VERCEL=1`.
-- **Hardened Public Studio API Security:**
-  - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/comments/multi-statement queries; hard 100-row cap).
-  - `/api/scenarios/{id}/approve` requires a server-signed **HMAC-SHA256 scope-bound HITL token** (`HTTP 401`/`403` on missing/forged/scope-mismatched tokens), locks `approved_by` server-side, records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes demo retries on an isolated temporary copy so shared `.rl` stores cannot be poisoned.
+- **Automated Test Suite:** **`28 / 28` passing** with `pip install -e ".[dev]"` (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`) · **`22 / 22` passing** (`6` ONNX-only cleanly skipped) without `fastembed` or under `VERCEL=1`.
+- **Public Studio API Guardrails & Demo-Mode HITL Note:**
+  - `/api/scenarios/{id}/cypher` enforces strict single-statement **read-only Cypher validation** (`HTTP 403` on `CREATE`/`MERGE`/`DELETE`/`DETACH`/`SET`/`DROP`/`CALL`/`LOAD`/`FOREACH`/comments/multi-statement queries; hard 100-row cap).
+  - `/api/scenarios/{id}/approve` verifies an HMAC-SHA256 scope-bound token (`HTTP 401`/`403` on missing/forged/mismatched tokens), records a tamper-evident **SHA-256 `approval_hash`** on `:HumanApproval`, and executes on an isolated temp copy so shared `.rl` stores cannot be mutated. **Demo UX caveat:** in the interactive Studio demo, `/run` and `/sandbox` auto-mint a short-lived `studio-sandbox` token for blocked steps so visitors can try the *"Grant :HumanApproval & Retry"* flow without SSO; in real deployments, approval tokens are minted exclusively by an authenticated operator portal sharing `GATEGRAPH_APPROVAL_SECRET` (never returned to agents).
 
 *(Scope Note: `GateGraph.rl` is a working embedded security architecture and hackathon prototype. To prevent untrusted subagents from spoofing `_meta.agent_id` or `delegated_from` in production deployments, configure `--identity-secret` / `GATEGRAPH_IDENTITY_SECRET` so your orchestrator signs `_meta` with `sign_agent_meta()`.)*
 

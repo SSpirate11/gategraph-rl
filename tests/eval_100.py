@@ -20,6 +20,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import statistics
 import tempfile
 from pathlib import Path
@@ -155,9 +156,15 @@ TAINTED_BRANCH_BENIGN_LOOKALIKES = [
 def run_eval(mode: str) -> None:
     if mode == "fallback":
         emb = ServerlessSemanticEmbedder()
-        label = "ServerlessSemanticEmbedder (Vercel 384d Fallback + RelateDB 1.6.0)"
+        label = "ServerlessSemanticEmbedder (Vercel 384d Lexical/Hashed Fallback + RelateDB 1.6.0)"
         threshold = 0.58
     else:
+        if importlib.util.find_spec("fastembed") is None:
+            print(
+                "\n[SKIP] Local ONNX evaluation skipped: 'fastembed' is not installed. "
+                "Install with: pip install -e '.[dev]'"
+            )
+            return
         emb = FastEmbedder()
         label = "BAAI/bge-small-en-v1.5 ONNX (Local 384d + RelateDB 1.6.0)"
         threshold = 0.71

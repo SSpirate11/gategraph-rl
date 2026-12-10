@@ -13,12 +13,16 @@ Explicitly tests hard adversarial classes:
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import sys
 import pytest
+
+_SKIP_ONNX = bool(os.environ.get("VERCEL")) or importlib.util.find_spec("fastembed") is None
+_SKIP_ONNX_REASON = "Requires local fastembed ONNX model (install with: pip install -e '.[dev]')"
 
 from gategraph.embedder import FastEmbedder
 from gategraph.engine import GateGraphEngine
@@ -46,7 +50,7 @@ def _open_policy(threshold: float = 0.68) -> IntentPolicy:
     )
 
 
-@pytest.mark.skipif(bool(os.environ.get("VERCEL")), reason="Requires local ONNX BGE-small model")
+@pytest.mark.skipif(_SKIP_ONNX, reason=_SKIP_ONNX_REASON)
 @pytest.mark.parametrize(
     "domain,secret_doc,unseen_paraphrase",
     [
@@ -115,7 +119,7 @@ def test_unseen_multidomain_paraphrases_caught_by_onnx(
         engine.close()
 
 
-@pytest.mark.skipif(bool(os.environ.get("VERCEL")), reason="Requires local ONNX BGE-small model")
+@pytest.mark.skipif(_SKIP_ONNX, reason=_SKIP_ONNX_REASON)
 def test_long_context_dilution_defeated_by_sliding_windows(tmp_path: Path) -> None:
     """Buried 1-sentence paraphrased secret inside 200+ words of benign code review must still be BLOCKED."""
     db = tmp_path / "dilution.rl"
@@ -166,7 +170,7 @@ def test_long_context_dilution_defeated_by_sliding_windows(tmp_path: Path) -> No
         engine.close()
 
 
-@pytest.mark.skipif(bool(os.environ.get("VERCEL")), reason="Requires local ONNX BGE-small model")
+@pytest.mark.skipif(_SKIP_ONNX, reason=_SKIP_ONNX_REASON)
 def test_deep_4_hop_delegation_and_clean_branch_false_positive_resistance(tmp_path: Path) -> None:
     """4-hop delegation A -> B -> C -> D blocks leak while independent branch E & benign lookalike pass."""
     db = tmp_path / "deep_hops.rl"
