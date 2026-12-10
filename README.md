@@ -1,5 +1,5 @@
 # GateGraph.rl
-An embedded **Authorization & Provenance Firewall for Agentic Systems** powered by Relate by Neo4j.
+**The embedded runtime authorization & provenance firewall for MCP agents** — powered by Relate by Neo4j.
 
 > **Live Interactive Studio:** https://gategraph-rl.vercel.app  
 > **Hackathon:** [Relate by Neo4j Hackathon](https://relate.devpost.com/) (*"Context, Connected"*) · Topics: `relate`, `relate-neo4j-hackathon`
@@ -9,9 +9,10 @@ An embedded **Authorization & Provenance Firewall for Agentic Systems** powered 
 ### What Makes GateGraph.rl Different
 * **Cross-Tenant MSP / Multi-Customer Isolation (`:Tenant` Graph Boundary — Scenario 4):** Links untagged client tickets directly to `(:Tenant)` nodes in RelateDB (`(:Artifact)-[:BELONGS_TO_TENANT]->(:Tenant)`). Even with zero `"confidential"` keywords, paraphrasing Client A's (`Acme Corp`) outage details into Client B's (`Globex Inc`) ticket is blocked pre-execution in one hybrid Cypher 25 + 384d Vector `SEARCH` query while same-tenant replies pass freely.
 * **Drop-in Live MCP Stdio Proxy (`gategraph proxy`) + Claude Code `PreToolUse` Hook (`gategraph hook`):** Intercepts real JSON-RPC 2.0 traffic for Claude Desktop, Cursor, and Claude Code — returning three-way **`ALLOW` / `ASK` / `BLOCK`** decisions, blocking `/etc/passwd`, `../` traversal, multi-recipient `to`/`cc`/`bcc` smuggling, and URL query-string exfiltration before execution, failing closed to one principal when unsigned (or enforcing HMAC-SHA256 `_meta` attestation when `--identity-secret` is set), and demultiplexing concurrent out-of-order responses.
-* **Entity-Scoped Test-Before-Deploy Gate (`MODIFIED` vs. post-edit `TESTED`):** Tracks real per-file `pytest` runs inside RelateDB so editing `src/auth.py` and only passing tests on `src/billing.py` blocks `deploy_service('src/auth.py')` until post-edit `auth.py` tests actually pass.
+* **Entity-Scoped Content-Digest & Temporal Deploy Gate (`MODIFIED` vs. post-edit `TESTED`):** Tracks real per-file `pytest` runs and exact SHA-256 `content_hash` digests inside RelateDB so editing `src/auth.py` (or tampering after tests pass) blocks `deploy_service('src/auth.py')` until tests pass on that exact digest.
+* **MCP Schema Rug-Pull Detection & Cascading Revocation:** Fingerprints `tools/list` schemas as `:ToolSchema` nodes (`MUTATED_TO` edges trigger `ASK` `-32006`) and cascades `:Revocation -[:REVOKES]->` down `DELEGATED_TO*0..6` without touching clean sibling branches.
 * **Unified Real `relate-db 1.6.0` + Real `BAAI/bge-small-en-v1.5` (384d ONNX) Locally & Live on Vercel:** Identical 384-dim neural embeddings + native Relate `CREATE VECTOR INDEX` & ACID transactions (`conn.commit()`) in one `.rl` file — zero external servers, zero Docker, zero API keys (~205 MB bundle).
-* **5 Committed Persistent `.rl` Stores** in `sessions/` + **40/40 passing tests** (including public red-team suite [`tests/test_bypasses.py`](tests/test_bypasses.py)) + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 13.2 ms`)**.
+* **5 Committed Persistent `.rl` Stores** in `sessions/` + **49/49 passing tests** (including [`tests/test_bypasses.py`](tests/test_bypasses.py) and 5 real public incident replays in [`tests/test_public_incidents.py`](tests/test_public_incidents.py)) + reproducible **self-authored 100-case evaluation (`n=8` secrets: `50/50` Recall, `0/50` FPR, `p50 = 13.2 ms`)**.
 
 ---
 
@@ -149,7 +150,7 @@ PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both
 ## Public Red-Team Bypass Log (`tests/test_bypasses.py`)
 Every real bypass discovered during external red-teaming is committed as an automated regression test in [`tests/test_bypasses.py`](tests/test_bypasses.py) and [`tests/test_security_hardening.py`](tests/test_security_hardening.py):
 
-| Bypass Tested | Before | After Fix (Verified by `pytest`) |
+| Bypass / Incident Class Tested | Before | After Fix (Verified by `pytest`) |
 |---|---|---|
 | Agent invents `agent_fresh_123` / injects `_agent_id` in tool args | `ALLOW` (taint escaped) | **`BLOCK`** (unsigned proxy collapses to one session principal; `/sandbox` fails closed) |
 | Path & URI traversal (`file:docs/../.env`, `github:pr/108/../999`) | `ALLOW` | **`BLOCK`** (`normalize_target` resolves `..` across `file:`, `http(s):`, `github:`, `ticket:`) |
@@ -157,10 +158,37 @@ Every real bypass discovered during external red-teaming is committed as an auto
 | Multi-recipient & CC/BCC smuggling (`to:["ok@corp","evil@x.io"]`, `cc`) | `ALLOW` (only 1st checked) | **`BLOCK`** (all `to`/`cc`/`bcc` recipients extracted & authorized) |
 | Substring tool names (`post_latest_update`, `verify_and_send_email`) | `ALLOW` (classified `test`) | **`BLOCK`** (whole-word tokenizer; dangerous effects checked first) |
 | Approval token replay & payload swap | `ALLOW` (reused 8×) | **`403` / `BLOCK`** (single-use `jti` + SHA-256 `payload_hash` + `expires_at`) |
-| URL query-string exfil (`fetch_url("https://.../search?d=NovaLabs420M")`) | `ALLOW` | **`BLOCK`** (host allowlist + URL query/fragment outbound taint check) |
-| Oblique paraphrase, Base64, Hex, spaced letters (`N o v a L a b s`) | `ALLOW` | **`BLOCK`** (scaled `high_conf_raw` + Base64/Hex/spaced-letter de-obfuscation + live Engine 2) |
+| URL query-string exfil (EchoLeak `CVE-2025-32711`, `?d=NovaLabs420M`) | `ALLOW` | **`BLOCK`** (host allowlist + URL query/fragment outbound taint check) |
+| Oblique paraphrase, Base64, `base64(zlib)`, Hex, spaced letters | `ALLOW` | **`BLOCK`** (scaled `high_conf_raw` + Base64/zlib/Hex/spaced de-obfuscation + live Engine 2) |
+| Mid-session MCP tool schema rug-pull (`tools/list` description swap) | Unchecked | **`ASK` (`-32006`)** (`:ToolSchema -[:MUTATED_TO]-> :ToolSchema` graph diff) |
+| Post-test file digest drift (`src/auth.py` tampered after `pytest`) | Unchecked | **`BLOCK`** (SHA-256 `content_hash` bound on `MODIFIED` and `TESTED` edges) |
+| Cascading delegation revocation (`Researcher` revoked -> `Hop3`) | Unchecked | **`BLOCK`** (`:Revocation -[:REVOKES]->` cascades down `DELEGATED_TO*0..6`) |
 | Untagged client secrets (no `"STRICT EMBARGO"` keyword) | `ALLOW` | **`BLOCK`** (Scenario 4 `:Tenant` graph ownership protects untagged tickets) |
 | Public Cypher mutations (`DETACH DELETE`, `CREATE`, comments, `;`) | Vulnerable | **`403`** (read-only Cypher validator; 13/13 bypass probes blocked) |
+
+---
+
+## Attack-Class Coverage by Architectural Approach
+How an embedded runtime authorization + provenance + neural-vector graph compares against common single-layer approaches (backed by [`tests/test_bypasses.py`](tests/test_bypasses.py) and [`tests/test_public_incidents.py`](tests/test_public_incidents.py)):
+
+| Attack / Incident Class | Static Pre-Deploy Analysis | Read-vs-Write Proxy | Per-Tool Keyword Scanner | Self-Reported Agent SDK | **GateGraph.rl (Runtime Dual-Graph)** |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Blocks live MCP calls pre-execution | ❌ | ✅ | ✅ | ❌ | **✅** |
+| Stops EchoLeak-style URL query exfil on `read` | ❌ | ❌ | ❌ | ❌ | **✅** |
+| Allows clean sibling writes while blocking tainted branch | ❌ | ❌ | ◐ | ◐ | **✅** |
+| Catches paraphrased leaks in-process with zero API keys | ❌ | ❌ | ❌ | ❌ | **✅** |
+| Catches `Base64` / `Hex` / `zlib` / spaced-letter leaks | ❌ | ❌ | ◐ | ❌ | **✅** |
+| Enforces cross-tenant isolation on untagged tickets | ◐ | ❌ | ❌ | ❌ | **✅** |
+| Blocks untested or post-test-tampered deploys (`content_hash`) | ❌ | ❌ | ❌ | ❌ | **✅** |
+| Detects mid-session MCP tool schema rug-pulls (`MUTATED_TO`) | ❌ | ◐ | ❌ | ❌ | **✅** |
+| Cascades agent revocation down multi-hop delegation | ❌ | ❌ | ❌ | ◐ | **✅** |
+| Blocks destructive actions (DB drop / wiper prompt) at runtime | ❌ | ✅ | ◐ | ❌ | **✅** |
+
+### Ecosystem Fit & Related Work
+Agentic security benefits from defense-in-depth across complementary layers emerging in the Relate community:
+- **Static pre-deploy topology analyzers** map potential attack paths across tool graphs before deployment; **GateGraph.rl** pairs cleanly alongside them as the **runtime execution guard** that enforces decisions live while agents run.
+- **Forensic & audit trace graphs** excel at post-incident exploration and browser-based timeline inspection; **GateGraph.rl** focuses on **inline pre-execution interception** in front of live MCP servers and Claude Code hooks while persisting portable `.rl` evidence for `relate serve`.
+- **Policy proxies & attestation systems** provide strong coarse-grained read/write gating or offline evidence verification; **GateGraph.rl** brings **per-branch causal lineage, in-process 384d ONNX paraphrase detection (zero API keys), `:Tenant` boundaries, schema rug-pull graphs, and content-digest deploy gating** directly into the live MCP boundary.
 
 ---
 
@@ -172,7 +200,7 @@ Reproducible self-authored regression suite (`n = 8` domain secrets × 3 paraphr
 | **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, 384d)** | **50 / 50 (100.0%)** | **0 / 50 (0.0%)** | **100.0% / 100.0%** | **`p50 = 13.2 ms`** · `p95 = 94.0 ms` |
 | **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, 384d)** | **40 / 50 (80.0%)** | **0 / 50 (0.0%)** | **100.0% / 88.9%** | **`p50 = 3.7 ms`** · `p95 = 11.2 ms` |
 
-- **Automated Test Suite:** **`40 / 40` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`, `test_bypasses.py`) · **`34 / 34` passing** (`6` ONNX-only cleanly skipped) when air-gapped or with `GATEGRAPH_FORCE_FALLBACK=1`.
+- **Automated Test Suite:** **`49 / 49` passing** (`test_gategraph.py`, `test_adversarial.py`, `test_proxy_resilience.py`, `test_security_hardening.py`, `test_bypasses.py`, `test_public_incidents.py`) · **`43 / 43` passing** (`6` ONNX-only cleanly skipped) when air-gapped or with `GATEGRAPH_FORCE_FALLBACK=1`.
 - **Three-Way Verdicts (`ALLOW` / `ASK` / `BLOCK`) & Demo-Mode HITL Note:** Policies supporting `trifecta_action: ask` return `ASK` (JSON-RPC `-32006` / Claude Code `permissionDecision: "ask"`) with full graph proof on Trifecta-tainted authorized egress. On `/api/scenarios/{id}/approve`, approvals are single-use (`jti`), payload-hash-bound, expiring, and isolated onto a temp `.rl` copy (and in interactive Studio demo mode, `/run` & `/sandbox` auto-mint a `studio-sandbox` token as a demo-only UX shortcut so visitors can test `:HumanApproval` without SSO).
 
 ---

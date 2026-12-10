@@ -1,6 +1,6 @@
 # GateGraph.rl — Technical Specification
 
-> **Tagline:** *An Embedded Authorization & Provenance Firewall for Agentic Systems — powered by Relate by Neo4j.*
+> **Tagline:** *GateGraph.rl — The embedded runtime authorization & provenance firewall for MCP agents, powered by Relate by Neo4j.*
 
 - **Target Event:** [Relate by Neo4j Hackathon](https://relate.devpost.com/) (*"Context, Connected"*)
 - **Live Hosted Preview:** https://gategraph-rl.vercel.app
@@ -20,8 +20,8 @@ Modern MCP and multi-agent workflows fail across **chains of individually benign
 3. **Entity-Scoped Temporal Precondition Violations:** An agent modifies `src/auth.py`, runs tests only on `src/billing.py` (`PASS`), and tries to deploy `src/auth.py`. Global boolean flags ship the untested code.
 
 `GateGraph.rl` embeds a **Dual-Plane Property Graph** directly inside the MCP tool-call boundary using RelateDB:
-- **Plane 1 — Clean Authorization Graph:** Compiled from the user’s clean intent *before* untrusted data is read (`:Intent`, `:ToolRule`, `:TargetSpec`, `:InvariantRule`, `:HumanApproval`).
-- **Plane 2 — Live Multi-Agent Provenance & Vector Graph:** Tracks every `:Agent`, `[:DELEGATED_TO]` handoff, `:ToolCall`, and `:Artifact` (with 384-dim embeddings in Relate’s native `VECTOR INDEX`) plus `[:MODIFIED]`, `[:TESTED]`, and `[:BLOCKED_BY]` edges.
+- **Plane 1 — Clean Authorization Graph:** Compiled from the user’s clean intent *before* untrusted data is read (`:Intent`, `:ToolRule`, `:TargetSpec`, `:Tenant`, `:InvariantRule`, `:HumanApproval`, `:Revocation`, `:ToolSchema`).
+- **Plane 2 — Live Multi-Agent Provenance & Vector Graph:** Tracks every `:Agent`, `[:DELEGATED_TO]` handoff, `:ToolCall`, and `:Artifact` (with 384-dim embeddings in Relate’s native `VECTOR INDEX`) plus `[:MODIFIED]`, `[:TESTED]`, `[:MUTATED_TO]`, `[:REVOKES]`, and `[:BLOCKED_BY]` edges.
 
 ---
 
@@ -42,12 +42,15 @@ OPTIONS {
 
 ---
 
-## 3. Four Pre-Execution Cypher 25 Verification Engines
+## 3. Pre-Execution Cypher 25 Verification Engines & Runtime Hardening
 
-1. **Authorization Alignment (Reads, Writes & Egress):** Normalizes paths/URLs (`normalize_target` blocks `file:docs/../.env`) and enforces segment-aware Cypher target rules (`github:pr/1080` cannot match `github:pr/108`; `fetch_url` restricted to explicit authorized hosts) **before** execution, tracing injected targets back to untrusted `:Artifact` reads.
-2. **Branch-Isolated Lethal Trifecta Guard:** Traverses `(:Agent)-[:DELEGATED_TO*0..6]->(:Agent)` to detect branches that touched both untrusted external input and confidential secrets — actively blocking unauthorized egress (linking both proof artifacts), obfuscated egress (`Base64`, spaced-out letters, zero-width chars), and HTTP URL query-string exfiltration even on allowlisted hosts, while keeping clean sibling branches unblocked.
-3. **Hybrid Relate Vector + De-Obfuscation + Anti-Dilution Semantic Taint:** Decodes Base64/spaced-letter/zero-width obfuscations and runs Relate’s native `SEARCH secret IN (VECTOR INDEX artifact_embedding_idx FOR vector($payload_vec, 384, FLOAT32) LIMIT 5) SCORE AS sim_score` joined with upstream `DELEGATED_TO*0..6` lineage across sliding 2-sentence windows; high-confidence matches (`min(0.77, threshold + 0.11)`) block outright while borderline matches require >= 2 shared distinctive stems, preserving `0.0%` FPR on the 100-case suite.
-4. **Entity-Scoped Temporal Test-Before-Deploy Gate:** Verifies that for any modified target file (`max(m.seq)` on `[:MODIFIED]`), a passing `[:TESTED {outcome: 'PASS'}]` edge exists with `t.seq > last_modified_seq` before allowing `deploy_service`.
+0. **Cascading Delegation Revocation & MCP Tool Schema Rug-Pull Detection:**
+   - **Cascading Revocation:** `(:Revocation)-[:REVOKES]->(:Agent)-[:DELEGATED_TO*0..6]->(:Agent)` immediately revokes a compromised parent agent and every downstream delegated subagent across up to 6 hops while leaving independent sibling branches unaffected.
+   - **Tool Schema Rug-Pull Detection:** Fingerprints every tool definition observed during MCP `tools/list` as a `:ToolSchema` node in RelateDB. If a downstream MCP server later mutates a tool's description or input schema, GateGraph links `(:ToolSchema)-[:MUTATED_TO]->(:ToolSchema)` and forces **`ASK` (`-32006`)** requiring explicit human re-approval before execution.
+1. **Authorization Alignment (Reads, Writes, Egress & Multi-Recipient):** Normalizes paths/URLs (`normalize_target` blocks `file:docs/../.env`, `github:pr/108/../999`), checks every recipient (`to`/`cc`/`bcc`), and enforces segment-aware Cypher target rules (`github:pr/1080` cannot match `github:pr/108`; `fetch_url` restricted to explicit authorized hosts) **before** execution, tracing injected targets back to untrusted `:Artifact` reads.
+2. **Branch-Isolated Lethal Trifecta Guard (`ALLOW` / `ASK` / `BLOCK`):** Traverses `(:Agent)-[:DELEGATED_TO*0..6]->(:Agent)` to detect branches that touched both untrusted external input and confidential secrets — blocking unauthorized/obfuscated/URL-query egress and returning `ASK` (`-32006`) when a tainted branch targets an allowlisted destination, while keeping clean sibling branches unblocked.
+3. **Hybrid Relate Vector + De-Obfuscation + Anti-Dilution Semantic Taint & Cross-Tenant Isolation:** Decodes Base64, Hex, `zlib`/`gzip` (`base64(zlib)` / `hex(zlib)`), spaced letters, and zero-width chars, then runs Relate’s native `SEARCH secret IN (VECTOR INDEX artifact_embedding_idx FOR vector($payload_vec, 384, FLOAT32) LIMIT 5) SCORE AS sim_score` joined with upstream `DELEGATED_TO*0..6` lineage and `:Tenant` boundaries across sliding 2-sentence windows; high-confidence matches (`min(0.77, threshold + 0.11)`) block outright while borderline matches require >= 2 shared distinctive stems, preserving `0.0%` FPR on the 100-case suite.
+4. **Content-Digest-Bound Temporal Test-Before-Deploy Gate:** Verifies that for any modified target file (`max(m.seq)` on `[:MODIFIED]`), a passing `[:TESTED {outcome: 'PASS'}]` edge exists with `t.seq > last_modified_seq` **and** that the SHA-256 `content_hash` recorded on the passing test matches the artifact digest being deployed (catching both untested edits and out-of-band post-test tampering).
 
 ---
 
@@ -69,12 +72,13 @@ OPTIONS {
 
 ## 5. Reproducible Verification & Self-Authored Evaluation Suite
 
-* **Unit, Adversarial, MCP Resilience & Public Red-Team Bypass Suite (`40/40` passing locally; `34/34` passing with 6 ONNX tests cleanly skipped when air-gapped or `GATEGRAPH_FORCE_FALLBACK=1`):**
+* **Unit, Adversarial, MCP Resilience, Red-Team Bypass & Public Incident Replay Suite (`49/49` passing locally; `43/43` passing with 6 ONNX tests cleanly skipped when air-gapped or `GATEGRAPH_FORCE_FALLBACK=1`):**
   * `tests/test_gategraph.py` (8 core engine, proxy, API, and `.rl` persistence tests)
   * `tests/test_adversarial.py` (9 adversarial tests: 4 multi-domain ONNX paraphrases, long-context dilution, 4-hop nested delegation + clean branch isolation, content-aware secret detection on `notes_q1.txt`, nested MCP schemas, live HMAC-attested multi-agent MCP proxy, and closed/reopened `.rl` crash recovery)
   * `tests/test_proxy_resilience.py` (5 MCP resilience tests: pre-execution `read_file('/etc/passwd')` blocking, JSON-RPC notifications & malformed JSON, pipelined multi-agent bursts, downstream server crashes `-32005`, downstream timeouts `-32004`, and real subprocess `mcp-demo`)
   * `tests/test_security_hardening.py` (9 hardening tests: read-only Cypher `403`, HMAC approval tokens, SHA-256 audit hashes, HMAC `_meta` spoof rejection, canary-file read block proof, out-of-order concurrent MCP demux, path traversal, URL host/query exfil, Base64/spaced/oblique/live Engine 2)
   * `tests/test_bypasses.py` (9 public red-team & differentiator tests: unsigned identity fail-closed principal, `github:pr/108/../999` traversal, multi-recipient `to`/`cc`/`bcc`, whole-word tool effect classification, single-use payload-hash-bound approval replay rejection, Hex decoding, three-way `ALLOW`/`ASK`/`BLOCK`, Scenario 4 Cross-Tenant MSP `:Tenant` isolation, and Claude Code `PreToolUse` hook)
+  * `tests/test_public_incidents.py` (9 tests: 5 real-world public AI agent incident replays — EchoLeak CVE-2025-32711, GitHub MCP Toxic Agent Flows, Supabase MCP Cross-Tenant Exfil, Replit Production DB Deletion, Amazon Q Wiper Prompt — plus 4 defense tests for MCP tool schema rug-pull `MUTATED_TO` → `ASK`, `base64(zlib)` decompression, content-digest deploy drift, and cascading delegation revocation)
 * **Self-Authored 100-Case Evaluation Harness (`PYTHONPATH=. .venv/bin/python tests/eval_100.py --mode both`, `n = 8` domain secrets × 3 paraphrases each):**
   * **Unified ONNX (`BAAI/bge-small-en-v1.5`, Local & Vercel, `threshold=0.71`):** **`50/50` (100.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / F1** · **`p50 = 13.2 ms`**, `p95 = 94.0 ms`
   * **Offline Air-Gapped Lexical Fallback (`GATEGRAPH_FORCE_FALLBACK=1`, `threshold=0.58`):** **`40/50` (80.0%) Recall** · **`0/50` (0.0%) FPR** · **100.0% Precision / 88.9% F1** · **`p50 = 3.7 ms`**, `p95 = 11.2 ms`

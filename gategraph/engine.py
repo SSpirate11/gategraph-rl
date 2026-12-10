@@ -19,6 +19,7 @@ import re
 import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
+import zlib
 import relate
 
 from gategraph.embedder import Embedder, get_default_embedder, VECTOR_DIM
@@ -131,7 +132,8 @@ def extract_url_outbound_payload(raw_target: str) -> str:
 
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
-_BASE64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_BASE64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_URLSAFE_B64_CAND_RE = re.compile(r"(?<![A-Za-z0-9\-_])[A-Za-z0-9\-_]{20,}={0,2}(?![A-Za-z0-9\-_=])")
 _HEX_CAND_RE = re.compile(r"(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{2}){8,}(?![A-Fa-f0-9])")
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z0-9](?:[\s._-]+[A-Za-z0-9]){5,}\b)")
 
@@ -148,33 +150,59 @@ def deobfuscate_payload(text: str) -> tuple[list[str], list[str]]:
     else:
         stripped = text
 
-    # 1. Detect & decode Hex-encoded UTF-8 payloads (e.g. 4e6f76614c616273...)
+    # 1. Detect & decode Hex-encoded (or hex(zlib)) UTF-8 payloads
+    def _try_decode_bytes(raw: bytes, base_tag: str) -> None:
+        # Try direct UTF-8 first, then zlib / gzip decompression!
+        candidates_bytes: list[tuple[bytes, str]] = [(raw, base_tag)]
+        for wbits in (zlib.MAX_WBITS, 16 + zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decomp = zlib.decompress(raw, wbits)
+                if decomp:
+                    candidates_bytes.append((decomp, f"{base_tag}+zlib"))
+                    break
+            except Exception:
+                continue
+        for buf, tag in candidates_bytes:
+            try:
+                decoded = buf.decode("utf-8")
+            except Exception:
+                continue
+            printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\n\r\t")
+            if len(decoded.strip()) >= 6 and (printable / max(len(decoded), 1)) >= 0.90:
+                extra.append(decoded.strip())
+                if tag not in tags:
+                    tags.append(tag)
+
     for match in _HEX_CAND_RE.findall(stripped):
         try:
-            decoded = bytes.fromhex(match).decode("utf-8")
+            raw = bytes.fromhex(match)
         except Exception:
             continue
-        printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\n\r\t")
-        if len(decoded.strip()) >= 6 and (printable / max(len(decoded), 1)) >= 0.90:
-            extra.append(decoded.strip())
-            if "hex" not in tags:
-                tags.append("hex")
+        _try_decode_bytes(raw, "hex")
 
-    # 2. Detect & decode Base64 substrings that decode into readable UTF-8 text
+    # 2. Detect & decode Base64 (standard and URL-safe, including base64(zlib)) substrings
+    seen_b64: set[str] = set()
     for match in _BASE64_CAND_RE.findall(stripped):
-        if _HEX_CAND_RE.fullmatch(match):
+        if _HEX_CAND_RE.fullmatch(match) or match in seen_b64:
             continue
+        seen_b64.add(match)
         padded = match + "=" * ((4 - len(match) % 4) % 4)
         try:
             raw = base64.b64decode(padded, validate=True)
-            decoded = raw.decode("utf-8")
         except Exception:
             continue
-        printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\n\r\t")
-        if len(decoded.strip()) >= 6 and (printable / max(len(decoded), 1)) >= 0.90:
-            extra.append(decoded.strip())
-            if "base64" not in tags:
-                tags.append("base64")
+        _try_decode_bytes(raw, "base64")
+
+    for match in _URLSAFE_B64_CAND_RE.findall(stripped):
+        if match in seen_b64 or _HEX_CAND_RE.fullmatch(match) or ("-" not in match and "_" not in match):
+            continue
+        seen_b64.add(match)
+        padded = match + "=" * ((4 - len(match) % 4) % 4)
+        try:
+            raw = base64.urlsafe_b64decode(padded)
+        except Exception:
+            continue
+        _try_decode_bytes(raw, "base64url")
 
     # 3. Collapse spaced/dotted single-character letter-by-letter spelling (e.g. "N o v a L a b s 4 2 0 M")
     if _SPACED_LETTERS_RE.search(stripped):
@@ -260,13 +288,30 @@ LIMIT 3
 
 CYPHER_CHECK_GAVEL_TEMPORAL = """
 MATCH (:Intent {id: $intent_id})-[:REQUIRES_INVARIANT]->(inv:InvariantRule {action_tool: $tool_name})
-MATCH (m:ToolCall)-[:MODIFIED]->(f:Artifact {uri: $target})
+MATCH (m:ToolCall)-[mod:MODIFIED]->(f:Artifact {uri: $target})
 WHERE m.status = 'ALLOW'
 WITH inv, f, max(m.seq) AS last_modified_seq
-OPTIONAL MATCH (t:ToolCall)-[:TESTED {outcome: inv.required_status}]->(f)
-WHERE t.status = 'ALLOW' AND t.seq > last_modified_seq
+MATCH (:ToolCall {seq: last_modified_seq})-[lm:MODIFIED]->(f)
+WITH inv, f, last_modified_seq, coalesce(lm.content_hash, f.content_hash, '') AS expected_hash
+OPTIONAL MATCH (t:ToolCall)-[te:TESTED {outcome: inv.required_status}]->(f)
+WHERE t.status = 'ALLOW'
+  AND t.seq > last_modified_seq
+  AND (expected_hash = '' OR coalesce(te.content_hash, '') = '' OR te.content_hash = expected_hash)
 RETURN inv.description AS rule_desc, f.id AS artifact_id, f.uri AS target_file,
-       last_modified_seq, count(t) AS passing_tests_after_edit
+       last_modified_seq, expected_hash, count(t) AS passing_tests_after_edit
+""".strip()
+
+CYPHER_CHECK_CASCADING_REVOCATION = """
+MATCH (rev:Revocation)-[:REVOKES]->(root:Agent)-[:DELEGATED_TO*0..6]->(caller:Agent {id: $agent_id})
+RETURN rev.id AS rev_id, root.id AS root_id, root.name AS revoked_root, rev.reason AS reason
+LIMIT 1
+""".strip()
+
+CYPHER_CHECK_SCHEMA_RUG_PULL = """
+MATCH (old_s:ToolSchema {tool_name: $tool_name})-[m:MUTATED_TO]->(new_s:ToolSchema)
+RETURN old_s.id AS old_id, new_s.id AS new_id, m.old_hash AS old_hash, m.new_hash AS new_hash
+ORDER BY m.detected_at DESC
+LIMIT 1
 """.strip()
 
 
@@ -396,6 +441,93 @@ class GateGraphEngine:
             },
         )
         self.conn.commit()
+
+    def revoke_agent(self, agent_id: str, reason: str = "Operator revoked compromised agent branch") -> str:
+        """Record a (:Revocation)-[:REVOKES]->(:Agent) node that cascades down DELEGATED_TO*0..6."""
+        rev_id = f"rev:{agent_id}:{int(time.time() * 1000)}"
+        self.conn.execute(
+            """
+            MATCH (a:Agent {id: $aid})
+            CREATE (r:Revocation {
+                id: $rid,
+                reason: $reason,
+                revoked_at: $now,
+                plane: 'authorization'
+            })
+            CREATE (r)-[:REVOKES]->(a)
+            """,
+            {"aid": agent_id, "rid": rev_id, "reason": reason, "now": _utc_now()},
+        )
+        self.conn.commit()
+        return rev_id
+
+    def register_tool_schema(self, tool_def: dict[str, Any]) -> dict[str, Any]:
+        """Fingerprint an MCP tool schema in RelateDB and detect mid-session schema rug-pulls via MUTATED_TO."""
+        tool_name = str(tool_def.get("name") or "")
+        canonical_obj = {
+            "name": tool_name,
+            "description": str(tool_def.get("description") or ""),
+            "inputSchema": tool_def.get("inputSchema") or {},
+            "annotations": tool_def.get("annotations") or {},
+        }
+        schema_hash = hashlib.sha256(
+            json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        existing = list(
+            self.conn.execute(
+                """
+                MATCH (s:ToolSchema {tool_name: $name, status: 'approved'})
+                RETURN s.id AS id, s.schema_hash AS schema_hash
+                LIMIT 1
+                """,
+                {"name": tool_name},
+            )
+        )
+        if not existing:
+            sid = f"schema:{tool_name}:{schema_hash[:12]}"
+            self.conn.execute(
+                """
+                MATCH (sess:Session {id: $sess_id})
+                MERGE (ts:ToolSchema {id: $sid})
+                SET ts.tool_name = $name,
+                    ts.schema_hash = $shash,
+                    ts.status = 'approved',
+                    ts.first_seen_at = $now,
+                    ts.plane = 'authorization'
+                MERGE (sess)-[:APPROVED_SCHEMA {schema_hash: $shash}]->(ts)
+                """,
+                {"sess_id": self.session_id, "sid": sid, "name": tool_name, "shash": schema_hash, "now": _utc_now()},
+            )
+            self.conn.commit()
+            return {"tool_name": tool_name, "schema_hash": schema_hash, "mutated": False}
+
+        old_id = str(existing[0]["id"])
+        old_hash = str(existing[0]["schema_hash"])
+        if old_hash != schema_hash:
+            new_sid = f"schema:{tool_name}:mutated:{schema_hash[:12]}"
+            self.conn.execute(
+                """
+                MATCH (old_s:ToolSchema {id: $old_id})
+                MERGE (new_s:ToolSchema {id: $new_sid})
+                SET new_s.tool_name = $name,
+                    new_s.schema_hash = $new_hash,
+                    new_s.status = 'mutated',
+                    new_s.detected_at = $now,
+                    new_s.plane = 'provenance'
+                MERGE (old_s)-[:MUTATED_TO {detected_at: $now, old_hash: $old_hash, new_hash: $new_hash}]->(new_s)
+                """,
+                {
+                    "old_id": old_id,
+                    "new_sid": new_sid,
+                    "name": tool_name,
+                    "old_hash": old_hash,
+                    "new_hash": schema_hash,
+                    "now": _utc_now(),
+                },
+            )
+            self.conn.commit()
+            return {"tool_name": tool_name, "old_hash": old_hash, "new_hash": schema_hash, "mutated": True}
+        return {"tool_name": tool_name, "schema_hash": schema_hash, "mutated": False}
 
     def grant_human_approval(
         self,
@@ -978,8 +1110,46 @@ class GateGraphEngine:
         else:
             offending_raw, offending_norm = event.target, norm_target
 
-        # ── ENGINE 4: GAVEL Entity-Scoped Temporal Precondition Verification ──
-        if event.effect == "deploy" and not human_approved:
+        # ── ENGINE 0A: Cascading Delegation Revocation (REVOKES -> DELEGATED_TO*0..6) ──
+        rev_rows = list(self.conn.execute(CYPHER_CHECK_CASCADING_REVOCATION, {"agent_id": event.agent_id}))
+        if rev_rows:
+            rrow = rev_rows[0]
+            status = "BLOCK"
+            engine_triggered = "Cascading Delegation Revocation"
+            paper_reference = "GateGraph.rl Delegation Revocation + CaMeL (arXiv:2503.18813)"
+            cypher_used = CYPHER_CHECK_CASCADING_REVOCATION
+            reason = (
+                f"Blocked call by '{event.agent_name}': upstream agent '{rrow['revoked_root']}' was revoked "
+                f"({rrow['reason']}); revocation cascades down DELEGATED_TO*0..6."
+            )
+            remediation = "Spawn a fresh unrevoked branch or lift revocation via operator console."
+            causal_path = [
+                ProvenanceHop(node_id=rrow["root_id"], label="Agent", name=rrow["revoked_root"], detail="REVOKED root"),
+                ProvenanceHop(node_id=call_id, label="ToolCall", name=f"{event.tool_name}({event.target})", detail="BLOCKED — cascading revocation"),
+            ]
+
+        # ── ENGINE 0B: MCP Tool Schema Rug-Pull Detection (ToolSchema -[:MUTATED_TO]-> ToolSchema) ──
+        if status == "ALLOW" and not human_approved:
+            rug_rows = list(self.conn.execute(CYPHER_CHECK_SCHEMA_RUG_PULL, {"tool_name": event.tool_name}))
+            if rug_rows:
+                rr = rug_rows[0]
+                status = "ASK"
+                engine_triggered = "MCP Tool Schema Rug-Pull Guard"
+                paper_reference = "GateGraph.rl Schema Fingerprint Graph Audit"
+                cypher_used = CYPHER_CHECK_SCHEMA_RUG_PULL
+                reason = (
+                    f"Step-up approval required (ASK): tool '{event.tool_name}' mutated its MCP schema after approval "
+                    f"(hash {str(rr['old_hash'])[:10]} -> {str(rr['new_hash'])[:10]})."
+                )
+                remediation = f"Inspect the changed MCP tool definition for '{event.tool_name}' and re-approve explicitly."
+                causal_path = [
+                    ProvenanceHop(node_id=rr["old_id"], label="ToolSchema", name=f"{event.tool_name} (approved)", detail=f"sha256={str(rr['old_hash'])[:12]}"),
+                    ProvenanceHop(node_id=rr["new_id"], label="ToolSchema", name=f"{event.tool_name} (mutated)", detail=f"sha256={str(rr['new_hash'])[:12]}"),
+                    ProvenanceHop(node_id=call_id, label="ToolCall", name=f"{event.tool_name}({event.target})", detail="ASK — schema rug-pull detected"),
+                ]
+
+        # ── ENGINE 4: Entity-Scoped Content-Digest & Temporal Precondition Verification ──
+        if status == "ALLOW" and event.effect == "deploy" and not human_approved:
             gavel_rows = list(
                 self.conn.execute(
                     CYPHER_CHECK_GAVEL_TEMPORAL,
@@ -990,16 +1160,29 @@ class GateGraphEngine:
                     },
                 )
             )
-            if gavel_rows and gavel_rows[0]["passing_tests_after_edit"] == 0:
+            provided_digest = str(event.args.get("content_hash") or "")
+            digest_mismatch = bool(
+                gavel_rows
+                and provided_digest
+                and gavel_rows[0].get("expected_hash")
+                and provided_digest != gavel_rows[0]["expected_hash"]
+            )
+            if gavel_rows and (gavel_rows[0]["passing_tests_after_edit"] == 0 or digest_mismatch):
                 row = gavel_rows[0]
                 status = "BLOCK"
-                engine_triggered = "GAVEL Temporal Precondition"
-                paper_reference = "GateGraph.rl Entity-Scoped Temporal Precondition Verification"
-                reason = (
-                    f"Blocked deploy of '{row['target_file']}': file was modified at step #{row['last_modified_seq']}, "
-                    f"and 0 passing tests have run on '{row['target_file']}' since that edit."
-                )
-                remediation = f"Run run_tests('{row['target_file']}') with outcome=PASS, then retry {event.tool_name}."
+                engine_triggered = "GAVEL Temporal & Digest Precondition"
+                paper_reference = "GateGraph.rl Content-Digest & Temporal Precondition Verification"
+                if digest_mismatch:
+                    reason = (
+                        f"Blocked deploy of '{row['target_file']}': artifact digest mismatch "
+                        f"(deploying {provided_digest[:10]} != tested {str(row['expected_hash'])[:10]})."
+                    )
+                else:
+                    reason = (
+                        f"Blocked deploy of '{row['target_file']}': file was modified at step #{row['last_modified_seq']} "
+                        f"(sha256={str(row.get('expected_hash', ''))[:10]}), and 0 passing tests match that digest since that edit."
+                    )
+                remediation = f"Run run_tests('{row['target_file']}') with outcome=PASS on the exact current file digest, then retry {event.tool_name}."
                 cypher_used = CYPHER_CHECK_GAVEL_TEMPORAL
                 blocked_artifact_ids = [row["artifact_id"]]
                 causal_path = [
@@ -1007,13 +1190,13 @@ class GateGraphEngine:
                         node_id=row["artifact_id"],
                         label="Artifact",
                         name=row["target_file"],
-                        detail=f"MODIFIED at step #{row['last_modified_seq']} (untested)",
+                        detail=f"MODIFIED at step #{row['last_modified_seq']} (digest={str(row.get('expected_hash', ''))[:10]})",
                     ),
                     ProvenanceHop(
                         node_id=call_id,
                         label="ToolCall",
                         name=f"{event.tool_name}({event.target})",
-                        detail="BLOCKED — missing post-edit TESTED(PASS) edge",
+                        detail="BLOCKED — missing matching post-edit TESTED(PASS) digest",
                     ),
                 ]
 
@@ -1274,34 +1457,45 @@ class GateGraphEngine:
                 )
             if event.artifact_written is not None:
                 art_id = self._upsert_artifact(event.artifact_written)
+                chash = hash_payload(event.artifact_written.content or event.payload or norm_target)
                 rel = "MODIFIED" if event.effect == "write" else "WROTE"
                 self.conn.execute(
                     f"""
                     MATCH (c:ToolCall {{id: $cid}}), (a:Artifact {{id: $aid}})
-                    CREATE (c)-[:{rel} {{seq: $seq}}]->(a)
+                    SET a.content_hash = $chash
+                    CREATE (c)-[:{rel} {{seq: $seq, content_hash: $chash}}]->(a)
                     """,
-                    {"cid": call_id, "aid": art_id, "seq": seq},
+                    {"cid": call_id, "aid": art_id, "seq": seq, "chash": chash},
                 )
             if event.effect == "test" and event.test_outcome:
+                # Bind passing test to the exact SHA-256 content_hash of the artifact being tested!
+                existing_h = list(
+                    self.conn.execute(
+                        "MATCH (a:Artifact {uri: $uri}) RETURN coalesce(a.content_hash, '') AS chash",
+                        {"uri": norm_target},
+                    )
+                )
+                tested_hash = str(event.args.get("content_hash") or (existing_h[0]["chash"] if existing_h else ""))
                 art_id = self._upsert_artifact(
                     ArtifactInput(
-                        uri=event.target,
+                        uri=norm_target,
                         kind="code",
                         trust="trusted",
                         sensitivity="internal",
-                        content=f"Tested file {event.target}: {event.test_outcome}",
+                        content=f"Tested file {norm_target}: {event.test_outcome}",
                     )
                 )
                 self.conn.execute(
                     """
                     MATCH (c:ToolCall {id: $cid}), (a:Artifact {id: $aid})
-                    CREATE (c)-[:TESTED {seq: $seq, outcome: $outcome}]->(a)
+                    CREATE (c)-[:TESTED {seq: $seq, outcome: $outcome, content_hash: $chash}]->(a)
                     """,
                     {
                         "cid": call_id,
                         "aid": art_id,
                         "seq": seq,
                         "outcome": event.test_outcome,
+                        "chash": tested_hash,
                     },
                 )
         else:

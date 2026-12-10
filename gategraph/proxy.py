@@ -641,6 +641,7 @@ class GateGraphMCPProxy:
                         for tool_def in (resp_obj.get("result") or {}).get("tools") or []:
                             if isinstance(tool_def, dict) and tool_def.get("name"):
                                 self.discovered_effects[str(tool_def["name"])] = infer_effect_from_schema(tool_def)
+                                self.engine.register_tool_schema(tool_def)
                     elif req_ctx.method == "tools/call" and req_ctx.effect == "read":
                         content_items = (resp_obj.get("result") or {}).get("content") or []
                         text = " ".join(
